@@ -17,10 +17,10 @@ Each release has a download for every desktop:
 
 | System | File | |
 |---|---|---|
-| macOS 14+ (Apple silicon and Intel) | `ramble-v…-macos.dmg` | open it, drag Ramble into Applications |
+| macOS 14+, Apple silicon | `ramble-v…-macos.dmg` | open it, drag Ramble into Applications |
 | Windows 10/11, x64 | `ramble-v…-windows-amd64.zip` | unzip, double-click `ramble.exe` (keep `DirectML.dll` beside it) |
 | Windows 11 on ARM | `ramble-v…-windows-arm64.zip` | the same |
-| Linux x64 / arm64 (glibc 2.35+) | `ramble-v…-linux-amd64.tar.gz` / `-arm64` | below |
+| Linux x64 / arm64 (glibc 2.39+: Ubuntu 24.04, Debian 13, Fedora 40 or newer) | `ramble-v…-linux-amd64.tar.gz` / `-arm64` | below |
 
 Unless the release was signed with a Developer ID, macOS refuses the
 first launch: System Settings → Privacy & Security → *Open Anyway*.
@@ -59,12 +59,14 @@ prebuilt library for it.
 Pushing a tag that matches the workspace version (`v0.2.0` for
 `version = "0.2.0"`), or creating a release with that new tag, runs
 `.github/workflows/release.yml`: format, lints and tests, then builds
-for Windows, macOS and Linux on x86_64 and arm64, a universal
+for Windows and Linux on x86_64 and arm64 and for Apple silicon Macs,
 `Ramble.app` in a disk image, and attaches everything with
 `SHA256SUMS` to the release.
 
-- Intel Macs: ONNX Runtime 1.24 has no Intel Mac binaries, so that job
-  builds it from source (about an hour the first time, then cached).
+- No Intel Mac build: transcription needs ONNX Runtime 1.24, which
+  Microsoft does not publish for Intel Macs, and its source repository
+  has been offline since 2026-11-18, so it cannot be built either. On an
+  Intel Mac, `cargo build` fails the same way.
 - Signing: the Mac app is signed ad hoc unless the repository has the
   Developer ID secrets the workflow names; with the App Store Connect
   key too, it is notarized and opens without the warning.

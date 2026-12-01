@@ -1,15 +1,21 @@
-# Builds Ramble for Windows, macOS and Linux, on x86_64 and arm64, when a
+# Builds Ramble for Windows and Linux on x86_64 and arm64, and macOS on
+# Apple silicon, when a
 # version tag is pushed (or a release is created with a new tag, which
 # pushes one), and attaches the downloads to that tag's GitHub release:
 #
 #   ramble-v<version>-windows-amd64.zip     ramble.exe, DirectML.dll
 #   ramble-v<version>-windows-arm64.zip     the same, software renderer
-#   ramble-v<version>-macos.dmg             Ramble.app, universal
+#   ramble-v<version>-macos.dmg             Ramble.app, Apple silicon
 #   ramble-v<version>-linux-amd64.tar.gz    ramble, .desktop entry, icon
 #   ramble-v<version>-linux-arm64.tar.gz
 #   SHA256SUMS
 #
 # The tag must be the workspace version: v0.2.0 for version = "0.2.0".
+#
+# No Intel Mac build: ort 2.0.0-rc.12 needs ONNX Runtime 1.24, which
+# Microsoft does not publish for Intel Macs, and its source repository
+# (github.com/microsoft/onnxruntime) has answered 404 since 2026-11-18,
+# so it cannot be built here either.
 #
 # macOS signing is optional, with the secrets baucord uses: without them
 # the app is signed ad hoc. MACOS_DEVELOPER_ID_P12_BASE64 and
@@ -29,9 +35,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The ONNX Runtime the Intel Mac build compiles: ort 2.0.0-rc.12 needs
-  # 1.24, and Microsoft no longer publishes 1.24 for Intel Macs.
-  ORT_VERSION: "1.24.2"
   # ONNX Runtime 1.24 is built for macOS 14; the app asks for the same.
   MACOSX_DEPLOYMENT_TARGET: "14.0"
 
@@ -82,12 +85,15 @@ jobs:
         include:
           - name: linux-amd64
             os: ubuntu-24.04
-            # Built in 22.04, so the binary runs on glibc 2.35 and newer.
-            container: ubuntu:22.04
+            # Built in 24.04: the ONNX Runtime ort-sys downloads for Linux
+            # uses glibc 2.38 symbols (__isoc23_strtol) and GCC 14's
+            # libstdc++ (__cxa_call_terminate), which 22.04 lacks. The
+            # binary runs on glibc 2.39 and newer.
+            container: ubuntu:24.04
             target: x86_64-unknown-linux-gnu
           - name: linux-arm64
             os: ubuntu-24.04-arm
-            container: ubuntu:22.04
+            container: ubuntu:24.04
             target: aarch64-unknown-linux-gnu
           - name: windows-amd64
             os: windows-latest
@@ -101,10 +107,6 @@ jobs:
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
-          - name: macos-amd64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            ort_from_source: true
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     defaults:
@@ -135,55 +137,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-
-      # ── ONNX Runtime from source (Intel Mac) ─────────────────────────
-      # Only the static libraries are kept, in the layout ort-sys reads
-      # from ORT_LIB_LOCATION (<dir>/Release/libonnxruntime_*.a and
-      # <dir>/Release/_deps/...).
-      - name: Restore ONNX Runtime
-        if: matrix.ort_from_source
-        id: ort-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/ort
-          key: ort-${{ env.ORT_VERSION }}-${{ matrix.target }}-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-v1
-
-      - name: Build ONNX Runtime ${{ env.ORT_VERSION }} (Intel Mac)
-        if: matrix.ort_from_source && steps.ort-cache.outputs.cache-hit != 'true'
-        env:
-          # Any git the build still runs fails at once instead of asking.
-          GIT_TERMINAL_PROMPT: "0"
-        run: |
-          set -euo pipefail
-          # The release's source tarball, not a git clone: its dependencies
-          # come from cmake/deps.txt as downloads, and git cannot stop to
-          # ask for credentials (a clone with submodules did, on a
-          # runner with no terminal).
-          mkdir -p "$RUNNER_TEMP/onnxruntime"
-          curl -fsSL --retry 3 \
-            "https://github.com/microsoft/onnxruntime/archive/refs/tags/v$ORT_VERSION.tar.gz" \
-            | tar -xz --strip-components 1 -C "$RUNNER_TEMP/onnxruntime"
-          cd "$RUNNER_TEMP/onnxruntime"
-          python3 tools/ci_build/build.py \
-            --build_dir build/MacOS --config Release --parallel \
-            --skip_tests --skip_submodule_sync --compile_no_warning_as_error \
-            --osx_arch x86_64 --apple_deploy_target "$MACOSX_DEPLOYMENT_TARGET" \
-            --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF
-          mkdir -p ~/ort/Release
-          rsync -a --include='*/' --include='*.a' --exclude='*' --prune-empty-dirs \
-            build/MacOS/Release/ ~/ort/Release/
-          ls ~/ort/Release/*.a
-
-      - name: Save ONNX Runtime
-        if: matrix.ort_from_source && steps.ort-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/ort
-          key: ort-${{ env.ORT_VERSION }}-${{ matrix.target }}-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-v1
-
-      - name: Use the built ONNX Runtime
-        if: matrix.ort_from_source
-        run: echo "ORT_LIB_LOCATION=$HOME/ort" >> "$GITHUB_ENV"
 
       # ── Build ────────────────────────────────────────────────────────
       # On Windows ort-sys copies DirectML.dll (its ONNX Runtime is built
@@ -261,7 +214,7 @@ jobs:
             dist/ramble-macos-*
           if-no-files-found: error
 
-  # One universal Ramble.app from the two macOS builds, in a disk image.
+  # Ramble.app from the Apple silicon build, in a disk image.
   macos-app:
     needs: [version, build]
     runs-on: macos-latest
@@ -324,7 +277,7 @@ jobs:
       - name: Build Ramble.app and the disk image
         run: |
           bash packaging/macos/package.sh "${{ needs.version.outputs.version }}" \
-            bins/ramble-macos-arm64 bins/ramble-macos-amd64 out
+            bins/ramble-macos-arm64 out
 
       - uses: actions/upload-artifact@v7
         with:
