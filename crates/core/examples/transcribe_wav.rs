@@ -1,0 +1,87 @@
+//! Runs a WAV file through the same path as the microphone: resampling,
+//! voice detection, segmenting, Parakeet. Prints each segment as it
+//! closes, with timings, then the whole transcript.
+//!
+//!     cargo run --release -p ramble-core --example transcribe_wav -- talk.wav
+//!
+//! Uses the models from the app's folder (or `RAMBLE_MODELS_DIR`),
+//! downloading them first if they are missing.
+
+use std::time::Instant;
+
+use ramble_core::models;
+use ramble_core::segmenter::{RATE, Segmenter, To16k, best_vad, smoothed};
+use transcribe_rs::onnx::Quantization;
+use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,ort=warn,transcribe_rs=warn"),
+    )
+    .init();
+    let path = std::env::args()
+        .nth(1)
+        .ok_or("usage: transcribe_wav <file.wav>")?;
+
+    let mut reader = hound::WavReader::open(&path)?;
+    let spec = reader.spec();
+    let channels = usize::from(spec.channels);
+    let samples: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
+        hound::SampleFormat::Int => {
+            let scale = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|s| s as f32 * scale))
+                .collect::<Result<_, _>>()?
+        }
+    };
+    let mono: Vec<f32> = samples
+        .chunks_exact(channels)
+        .map(|f| f.iter().sum::<f32>() / channels as f32)
+        .collect();
+    println!(
+        "{path}: {:.1} s at {} Hz",
+        mono.len() as f32 / spec.sample_rate as f32,
+        spec.sample_rate
+    );
+
+    if !models::parakeet_ready() {
+        models::ensure(&|f, done, total| eprintln!("{f}: {done}/{total}"))?;
+    }
+    let t = Instant::now();
+    let mut model = ParakeetModel::load(&models::parakeet_dir(), &Quantization::Int8)?;
+    println!("model loaded in {:.1?}", t.elapsed());
+
+    let mut resampler = To16k::new(spec.sample_rate)?;
+    let mut segmenter = Segmenter::new(smoothed(best_vad()));
+    let mut segments = Vec::new();
+    // 10 ms pieces, as a sound card delivers them.
+    for piece in mono.chunks((spec.sample_rate / 100) as usize) {
+        let audio = resampler.push(piece);
+        segments.extend(segmenter.push(&audio));
+    }
+    let tail = resampler.flush();
+    segments.extend(segmenter.push(&tail));
+    segments.extend(segmenter.finish());
+
+    let params = ParakeetParams::default();
+    let mut all = Vec::new();
+    let mut audio_secs = 0.0;
+    let started = Instant::now();
+    for (i, seg) in segments.iter().enumerate() {
+        let secs = seg.len() as f32 / RATE as f32;
+        audio_secs += secs;
+        let t = Instant::now();
+        let text = model.transcribe_with(seg, &params)?.text.trim().to_owned();
+        println!("[{i}] {secs:.1} s in {:.2?}: {text}", t.elapsed());
+        all.push(text);
+    }
+    println!(
+        "\n{} segments, {audio_secs:.1} s of speech in {:.1?}\n\n{}",
+        segments.len(),
+        started.elapsed(),
+        all.join(" ")
+    );
+    Ok(())
+}

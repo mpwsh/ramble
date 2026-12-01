@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ramble
+GenericName=Dictation
+Comment=Talk, and get a summary on your clipboard
+Exec=ramble
+Icon=ramble
+Terminal=false
+Categories=Utility;AudioVideo;
+Keywords=dictation;speech;transcribe;summary;
+StartupWMClass=ramble

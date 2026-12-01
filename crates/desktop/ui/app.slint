@@ -1,0 +1,1321 @@
+// Ramble's desktop UI: the record page, the settings page and the tray.
+//
+// The window holds no logic: every property is set by main.rs, and
+// every button is a callback. Text the user edits (transcript, result,
+// settings fields) is `in-out` so main.rs can read it back.
+
+import {
+    Button, CheckBox, ComboBox, GroupBox, HorizontalBox, LineEdit, ScrollView,
+    SpinBox, TextEdit, VerticalBox, Palette,
+} from "std-widgets.slint";
+import { Icon, IconSet, IconDisplay } from "@lucide";
+
+// The app's own fonts, built into the binary: the same letters on
+// Windows, macOS and Linux, whatever the system has. IBM Plex (SIL Open
+// Font License, assets/fonts/OFL.txt), used unmodified.
+import "../assets/fonts/IBMPlexSans-Regular.ttf";
+import "../assets/fonts/IBMPlexSans-Medium.ttf";
+import "../assets/fonts/IBMPlexSans-SemiBold.ttf";
+import "../assets/fonts/IBMPlexMono-Regular.ttf";
+import "../assets/fonts/IBMPlexMono-Medium.ttf";
+
+export enum Phase { idle, preparing, listening, paused, finishing, summarizing }
+
+// The few colors the app sets itself; everything else comes from the
+// widget style's Palette. Each pair is measured against the style's
+// window background (#fafafa light, #1c1c1c dark).
+global Theme {
+    // From the style's own text color, so it is right however the
+    // scheme was chosen: by the system, or by the theme setting.
+    out property <bool> dark: Palette.foreground.to-hsv().value > 0.5;
+    // Record button at rest: 10.9:1 / 3.7:1 against the window, and its
+    // white mark 4.6:1 or more on it. Hover is one small step lighter.
+    out property <color> record: dark ? #6b7590 : #343a4a;
+    out property <color> record-hover: dark ? #77819b : #404759;
+    out property <color> record-pressed: dark ? #5d6680 : #263041;
+    // Recording: red, as recording is everywhere. 3.5:1 on dark.
+    out property <color> live: #d63031;
+    out property <color> live-hover: #de4546;
+    out property <color> live-pressed: #b02324;
+    // Busy is a disabled state: no contrast requirement.
+    out property <color> busy: dark ? #4a4f5a : #9aa0a6;
+    // Error text: 5.4:1 light, 6.1:1 dark.
+    out property <color> error: dark ? #ff6b6b : #c62828;
+    out property <color> level: #2ecc71;
+}
+
+// Spacing steps, on a 4px grid. Inside a group is smaller than between
+// groups, so each label reads with its own field.
+global Space {
+    out property <length> tight: 4px;     // a label and its field
+    out property <length> row: 8px;       // rows of one group
+    out property <length> group: 16px;    // between groups
+    // Around the page: room on every side, a little more at the bottom.
+    out property <length> page-x: 14px;
+    out property <length> page-top: 12px;
+    out property <length> page-bottom: 14px;
+    out property <length> label-column: 96px;
+    // Past this, lines of text get too long to read: the page stops
+    // growing and centers.
+    out property <length> page-max: 760px;
+}
+
+// Type sizes by use.
+global Type {
+    out property <string> family: "IBM Plex Sans";
+    out property <string> mono: "IBM Plex Mono";
+    out property <length> meta: 12px;     // labels, hints, the timer lines
+    out property <length> body: 13px;     // the transcript, the title bar
+    out property <length> reading: 14px;  // the status line, the result
+}
+
+// The left column of a settings row.
+component RowLabel inherits Text {
+    width: Space.label-column;
+    color: Palette.foreground;
+    opacity: 0.7;
+    font-size: Type.meta;
+    vertical-alignment: center;
+}
+
+// A line under a settings field, starting where the field starts: a
+// hint, or what went wrong with it.
+component FieldNote inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> error;
+    spacing: Space.row;
+    Rectangle { width: Space.label-column; }
+    Text {
+        horizontal-stretch: 1;
+        text: root.text;
+        color: root.error ? Theme.error : Palette.foreground;
+        opacity: root.error ? 1.0 : 0.7;
+        font-size: Type.meta;
+        wrap: word-wrap;
+    }
+}
+
+// A heading inside a settings section.
+component SubHeading inherits Text {
+    color: Palette.foreground;
+    font-size: Type.meta;
+    font-weight: 500;
+    accessible-role: text;
+}
+
+// A link under a settings field, starting where the field starts.
+// Opens a page in the browser.
+component LinkNote inherits HorizontalLayout {
+    in property <string> text;
+    callback clicked();
+    spacing: Space.row;
+    Rectangle { width: Space.label-column; }
+    Rectangle {
+        horizontal-stretch: 1;
+        height: link.preferred-height + 4px;
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-action-default => { root.clicked(); }
+        Rectangle {
+            x: -2px;
+            width: link.preferred-width + 4px;
+            border-radius: 4px;
+            border-width: focus.has-focus ? 2px : 0px;
+            border-color: Palette.accent-background;
+        }
+        link := HorizontalLayout {
+            alignment: start;
+            spacing: Space.tight;
+            Text {
+                text: root.text;
+                // The style's accent, darkened in light mode to read as text.
+                color: Theme.dark ? Palette.accent-background : Palette.accent-background.darker(0.2);
+                font-size: Type.meta;
+                vertical-alignment: center;
+            }
+            IconDisplay {
+                width: 12px;
+                height: 12px;
+                y: (parent.height - self.height) / 2;
+                icon: IconSet.ExternalLink;
+                size: 12px;
+                stroke: Theme.dark ? Palette.accent-background : Palette.accent-background.darker(0.2);
+                stroke-width: 2;
+            }
+        }
+        focus := FocusScope {
+            width: link.preferred-width;
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.clicked(); }
+            }
+            key-pressed(event) => {
+                if event.text == " " || event.text == Key.Return {
+                    root.clicked();
+                    return accept;
+                }
+                reject
+            }
+        }
+    }
+}
+
+// A label above a field.
+component Label inherits Text {
+    color: Palette.foreground;
+    opacity: 0.7;
+    font-size: Type.meta;
+    vertical-alignment: center;
+}
+
+// A small round button with an icon: settings, back. Keyboard and
+// screen readers reach it like any button.
+component IconButton inherits Rectangle {
+    in property <Icon> icon;
+    in property <string> label;
+    /// Sits on a surface of its own, for use over text.
+    in property <bool> raised;
+    callback clicked();
+
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: touch.pressed ? Palette.alternate-background.darker(0.1)
+        : touch.has-hover ? Palette.alternate-background
+        : root.raised ? Palette.background : transparent;
+    border-width: root.raised ? 1px : 0px;
+    border-color: Palette.border;
+    animate background { duration: 150ms; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    Rectangle {
+        border-radius: parent.border-radius;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Palette.accent-background;
+    }
+    IconDisplay {
+        icon: root.icon;
+        size: 18px;
+        stroke: Palette.foreground;
+        stroke-width: 1.5;
+    }
+    // The click area inside the focus scope, never under it.
+    focus := FocusScope {
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// Copies the result: a clipboard that turns into a check for a moment
+// once it has, so the copy is seen as well as done.
+component CopyButton inherits Rectangle {
+    in property <bool> enabled: true;
+    callback clicked();
+    property <bool> copied;
+
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: touch.pressed ? Palette.alternate-background.darker(0.1)
+        : touch.has-hover ? Palette.alternate-background : Palette.background;
+    border-width: 1px;
+    border-color: Palette.border;
+    opacity: root.enabled ? 1.0 : 0.4;
+    animate background { duration: 150ms; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: root.copied ? "Copied" : "Copy result";
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.copy(); }
+
+    function copy() {
+        if root.enabled {
+            root.clicked();
+            root.copied = true;
+        }
+    }
+
+    Rectangle {
+        border-radius: parent.border-radius;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Palette.accent-background;
+    }
+    // Both icons drawn; the one not in use faded and shrunk away.
+    IconDisplay {
+        icon: IconSet.Clipboard;
+        size: 16px;
+        stroke: Palette.foreground;
+        stroke-width: 1.5;
+        opacity: root.copied ? 0 : 1;
+        transform-scale: root.copied ? 0.25 : 1;
+        animate opacity, transform-scale { duration: 300ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+    }
+    IconDisplay {
+        icon: IconSet.Check;
+        size: 16px;
+        stroke: Palette.foreground;
+        stroke-width: 1.5;
+        opacity: root.copied ? 1 : 0;
+        transform-scale: root.copied ? 1 : 0.25;
+        animate opacity, transform-scale { duration: 300ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+    }
+    Timer {
+        interval: 1500ms;
+        running: root.copied;
+        triggered => { root.copied = false; }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        touch := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { root.copy(); }
+        }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.copy();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// Records a shortcut by pressing it: click (or Space), then press a key
+// or a combination. Escape keeps the old one, Backspace removes it.
+component ShortcutField inherits Rectangle {
+    /// The current shortcut in words, "" for none.
+    in property <string> shortcut;
+    in-out property <bool> capturing;
+    callback start-capture();
+    /// A key while capturing: true when the capture is over.
+    callback key(string, bool, bool, bool, bool) -> bool;
+    callback cancel-capture();
+
+    height: 32px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: focus.has-focus ? Palette.accent-background : Palette.border;
+    background: Palette.control-background;
+    accessible-role: button;
+    accessible-label: "Shortcut: " + (root.shortcut == "" ? "none" : root.shortcut);
+    accessible-action-default => { root.begin(); }
+
+    function begin() {
+        focus.focus();
+        if !root.capturing {
+            root.capturing = true;
+            root.start-capture();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            text: root.capturing ? "Press a key or combination…"
+                : root.shortcut == "" ? "None" : root.shortcut;
+            color: Palette.foreground;
+            opacity: root.capturing || root.shortcut == "" ? 0.6 : 1.0;
+            font-size: Type.body;
+        }
+    }
+    focus := FocusScope {
+        changed has-focus => {
+            if !self.has-focus && root.capturing {
+                root.capturing = false;
+                root.cancel-capture();
+            }
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.begin(); }
+        }
+        key-pressed(event) => {
+            if !root.capturing {
+                if event.text == " " || event.text == Key.Return {
+                    root.begin();
+                    return accept;
+                }
+                return reject;
+            }
+            if root.key(event.text, event.modifiers.control, event.modifiers.alt,
+                event.modifiers.shift, event.modifiers.meta) {
+                root.capturing = false;
+            }
+            accept
+        }
+    }
+}
+
+// The big round button: start, pause, resume. Focusable: Tab reaches it,
+// Space or Return presses it, and screen readers hear what it will do.
+component RecordButton inherits Rectangle {
+    in property <Phase> phase;
+    callback clicked();
+
+    property <bool> busy: phase == Phase.preparing || phase == Phase.finishing
+        || phase == Phase.summarizing;
+    property <bool> live: phase == Phase.listening;
+    property <bool> pressed: touch.pressed || focus.key-down;
+
+    width: 72px;
+    height: 72px;
+
+    accessible-role: button;
+    accessible-label: root.live ? "Pause"
+        : root.phase == Phase.paused ? "Resume recording"
+        : root.busy ? "Working" : "Start recording";
+    accessible-enabled: !root.busy;
+    accessible-action-default => {
+        if !root.busy { root.clicked(); }
+    }
+
+    // Focus ring: 2px, 3px out from the button, in the style's accent.
+    Rectangle {
+        width: parent.width + 10px;
+        height: parent.height + 10px;
+        border-radius: self.width / 2;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Palette.accent-background;
+    }
+
+    Rectangle {
+        border-radius: self.width / 2;
+        background: root.live
+            ? (root.pressed ? Theme.live-pressed : touch.has-hover ? Theme.live-hover : Theme.live)
+            : root.busy ? Theme.busy
+            : (root.pressed ? Theme.record-pressed
+                : touch.has-hover ? Theme.record-hover : Theme.record);
+        animate background { duration: 150ms; easing: ease-out; }
+        // Press feedback: a small give, as a physical button has.
+        transform-scale: root.pressed ? 0.96 : 1.0;
+        animate transform-scale { duration: 150ms; easing: ease-out; }
+
+        // A dot to record or resume, two bars to pause: both drawn, the
+        // one not in use faded and shrunk away, so one turns into the other.
+        Rectangle {
+            width: 26px;
+            height: 26px;
+            border-radius: 13px;
+            background: white;
+            opacity: root.live ? 0 : root.busy ? 0.6 : 1.0;
+            transform-scale: root.live ? 0.25 : 1.0;
+            animate opacity, transform-scale {
+                duration: 300ms;
+                easing: cubic-bezier(0.2, 0, 0, 1);
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 6px;
+            opacity: root.live ? 1.0 : 0;
+            transform-scale: root.live ? 1.0 : 0.25;
+            animate opacity, transform-scale {
+                duration: 300ms;
+                easing: cubic-bezier(0.2, 0, 0, 1);
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle { width: 7px; height: 24px; border-radius: 2px; background: white; }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle { width: 7px; height: 24px; border-radius: 2px; background: white; }
+            }
+        }
+    }
+
+    // The click area inside the focus scope: a FocusScope above it would
+    // take the click for focus and the button would never fire.
+    focus := FocusScope {
+        property <bool> key-down;
+        enabled: !root.busy;
+
+        touch := TouchArea {
+            enabled: !root.busy;
+            mouse-cursor: root.busy ? default : pointer;
+            clicked => {
+                focus.focus();
+                root.clicked();
+            }
+        }
+
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                self.key-down = true;
+                return accept;
+            }
+            reject
+        }
+        key-released(event) => {
+            if self.key-down && (event.text == " " || event.text == Key.Return) {
+                self.key-down = false;
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// Ends the session. Quieter than the record button: a ring with a
+// square, beside it while a session is open.
+component StopButton inherits Rectangle {
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 44px;
+    height: 44px;
+    border-radius: self.width / 2;
+    background: touch.pressed ? Palette.alternate-background.darker(0.1)
+        : touch.has-hover ? Palette.alternate-background : Palette.background;
+    border-width: 1px;
+    border-color: Palette.border;
+    animate background { duration: 150ms; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: "Stop recording";
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled { root.clicked(); }
+    }
+
+    Rectangle {
+        width: parent.width + 8px;
+        height: parent.height + 8px;
+        border-radius: self.width / 2;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Palette.accent-background;
+    }
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        border-radius: 3px;
+        background: Palette.foreground;
+        opacity: root.enabled ? 1.0 : 0.4;
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        touch := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { root.clicked(); }
+        }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// The mic level: a track, and a fill that grows from the left. The fill
+// is scaled, not resized, so the meter never re-lays-out its parent.
+component LevelMeter inherits Rectangle {
+    in property <float> level;
+    in property <bool> active;
+
+    height: 6px;
+    border-radius: 3px;
+    background: Palette.alternate-background;
+    accessible-role: progress-indicator;
+    accessible-label: "Microphone level";
+    accessible-value: round(clamp(root.level, 0, 1) * 100) + "%";
+
+    Rectangle {
+        x: 0;
+        border-radius: 3px;
+        background: root.active ? Theme.level : transparent;
+        transform-origin: { x: 0, y: self.height / 2 };
+        transform-scale-x: clamp(root.level, 0, 1);
+        animate transform-scale-x { duration: 90ms; easing: ease-out; }
+    }
+}
+
+// The macOS title bar is hidden (transparent, with the content drawn
+// under it); this strip takes its place. The system's close/minimize/
+// zoom buttons float over its left end, so nothing is drawn there.
+// Dragging it moves the window, double-clicking zooms it, as with the
+// native one.
+component TitleBar inherits Rectangle {
+    in property <bool> recording;
+    callback drag-window();
+    callback zoom-window();
+
+    height: 32px;
+
+    // `moved`, not `pressed`: starting the system's window drag on the
+    // press would swallow the second click of a double-click.
+    property <bool> dragging;
+    TouchArea {
+        moved => {
+            if self.pressed && !root.dragging {
+                root.dragging = true;
+                root.drag-window();
+            }
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.up { root.dragging = false; }
+        }
+        double-clicked => { root.zoom-window(); }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: Space.row;
+        if root.recording: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.live;
+            }
+        }
+        Text {
+            text: root.recording ? "Ramble · recording" : "Ramble";
+            font-size: Type.body;
+            font-weight: 600;
+            color: Palette.foreground;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Ramble";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 560px;
+    preferred-height: 760px;
+    min-width: 420px;
+    min-height: 560px;
+    default-font-family: Type.family;
+    // Medium, not Regular: at 12–14px Regular read too thin.
+    default-font-weight: 500;
+
+    // ── Recording state (set by main.rs) ──
+    in property <Phase> phase: Phase.idle;
+    in property <string> status;
+    in property <bool> status-is-error: false;
+    /// Mic level 0..1.
+    in property <float> level: 0;
+    /// Time recorded in this session, pauses left out: "1:42".
+    in property <string> duration;
+    /// Under the duration: "Stops in 1:52 without speech", or "Paused".
+    in property <string> countdown;
+    /// How to use the global shortcut, as a sentence: "Hold F8 to record".
+    in property <string> hotkey-hint;
+    in-out property <string> transcript;
+    in-out property <string> result;
+    /// The send button, named for the output mode: "Summarize".
+    in property <string> send-label: "Summarize";
+
+    // ── Output options on the main page ──
+    in property <[string]> mode-labels: ["Summary", "Clean text", "Transcript only"];
+    in-out property <int> mode-index;
+    in property <[string]> language-labels: ["Same as spoken"];
+    in-out property <int> language-index;
+
+    // ── Settings ──
+    in-out property <bool> settings-open;
+    in property <[string]> provider-labels: ["Anthropic Claude", "Google Gemini", "OpenAI", "DeepSeek", "On this computer (Ollama, LM Studio)"];
+    in-out property <int> provider-index;
+    in-out property <string> api-key;
+    in property <string> api-key-placeholder;
+    /// "Get a key at …": opens the provider's key page.
+    in property <string> key-link;
+    /// The provider is a server on this computer: a server address
+    /// instead of a key.
+    in property <bool> local-server;
+    in-out property <string> server-url;
+    in-out property <string> model;
+    in property <[string]> model-choices;
+    in property <bool> fetching-models;
+    /// Why the model list could not be fetched; shown under the model.
+    in property <string> model-error;
+    in property <[string]> device-labels: ["System default"];
+    in-out property <int> device-index;
+    in-out property <int> silence-secs: 10;
+    /// The shortcut being edited, stored form ("ctrl+alt+Space").
+    in-out property <string> hotkey;
+    /// The same in words, for the field.
+    in property <string> hotkey-display;
+    in-out property <bool> capturing-shortcut;
+    in property <[string]> hotkey-mode-labels: ["Press to start or pause", "Hold to record"];
+    in-out property <int> hotkey-mode-index;
+    /// Send the transcript whenever recording stops.
+    in-out property <bool> auto-send;
+    in property <[string]> theme-labels: ["Same as the system", "Light", "Dark"];
+    /// 0: follow the system; 1: light; 2: dark.
+    in-out property <int> theme-index;
+    /// Why the shortcut was refused; shown under it.
+    in property <string> shortcut-error;
+    in-out property <string> instructions;
+    in-out property <bool> auto-copy: true;
+    in-out property <bool> start-in-tray;
+    in property <string> speech-model-name: "Parakeet TDT 0.6B v3";
+    in property <bool> speech-model-ready;
+    /// "Downloaded · 640 MB", "Not downloaded…", or download progress.
+    in property <string> speech-model-status;
+    /// Why the last download or delete failed; shown in the section.
+    in property <string> speech-model-error;
+    in property <string> settings-note;
+    in property <bool> settings-note-is-error;
+
+    /// The big button: start, pause or resume.
+    callback record-clicked();
+    callback stop-clicked();
+    callback send-clicked();
+    callback copy-result();
+    callback quick-options-changed();
+    callback settings-opened();
+    callback provider-switched(int);
+    callback fetch-models();
+    callback save-settings();
+    callback revert-settings();
+    callback open-models-folder();
+    callback open-key-page();
+    callback download-models();
+    callback shortcut-capture-started();
+    /// The theme changed (picked, or loaded): main.rs tells the window
+    /// frame, so the macOS title bar buttons match.
+    callback theme-changed(int);
+    callback shortcut-key(string, bool, bool, bool, bool) -> bool;
+    callback shortcut-capture-cancelled();
+    callback delete-models();
+
+    /// macOS: the system title bar is hidden and `TitleBar` drawn instead.
+    in property <bool> custom-titlebar;
+    callback drag-window();
+    callback zoom-window();
+
+    property <bool> in-session: phase == Phase.listening || phase == Phase.paused;
+
+    function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+        root.theme-changed(root.theme-index);
+    }
+    init => { root.apply-theme(); }
+    changed theme-index => { root.apply-theme(); }
+    property <bool> busy: phase == Phase.preparing || phase == Phase.finishing
+        || phase == Phase.summarizing;
+    /// The transcript is the person's to edit whenever no words are
+    /// arriving in it: before, after, and while paused.
+    property <bool> transcript-editable: phase == Phase.idle || phase == Phase.paused;
+
+    VerticalLayout {
+        if root.custom-titlebar: TitleBar {
+            recording: root.phase == Phase.listening;
+            drag-window => { root.drag-window(); }
+            zoom-window => { root.zoom-window(); }
+        }
+
+        // ── Main page ──
+        if !root.settings-open: HorizontalLayout {
+            // Centered and capped: spacers take what the page cannot
+            // use past `page-max`.
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                horizontal-stretch: 1000;
+                max-width: Space.page-max;
+                padding-left: Space.page-x;
+                padding-right: Space.page-x;
+                padding-top: Space.page-top;
+                padding-bottom: Space.page-bottom;
+                spacing: Space.group;
+
+                // The buttons, what they are doing, and settings.
+                HorizontalLayout {
+                    spacing: Space.group;
+                    RecordButton {
+                        phase: root.phase;
+                        clicked => { root.record-clicked(); }
+                    }
+                    if root.in-session: VerticalLayout {
+                        alignment: center;
+                        StopButton {
+                            enabled: !root.busy;
+                            clicked => { root.stop-clicked(); }
+                        }
+                    }
+                    // Takes the rest of the row whatever its text says,
+                    // so the meter's length never follows the text.
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: Space.row;
+                        Text {
+                            text: root.status;
+                            color: root.status-is-error ? Theme.error : Palette.foreground;
+                            wrap: word-wrap;
+                            font-size: Type.reading;
+                        }
+                        LevelMeter {
+                            level: root.level;
+                            active: root.phase == Phase.listening;
+                        }
+                        if root.in-session: VerticalLayout {
+                            spacing: Space.tight;
+                            Label {
+                                text: root.duration;
+                                // Plex Mono: Slint has no tabular figures, and the digits
+                                // must not jiggle as they tick.
+                                font-family: Type.mono;
+                            }
+                            Label {
+                                text: root.countdown;
+                                // Plex Mono: Slint has no tabular figures, and the digits
+                                // must not jiggle as they tick.
+                                font-family: Type.mono;
+                                wrap: word-wrap;
+                            }
+                        }
+                        if !root.in-session && root.hotkey-hint != "": Label {
+                            text: root.hotkey-hint;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        IconButton {
+                            icon: IconSet.Settings;
+                            label: "Settings";
+                            clicked => {
+                                root.settings-open = true;
+                                root.settings-opened();
+                            }
+                        }
+                    }
+                }
+
+                // Labels above the pickers: two columns fit the narrowest
+                // window, where labels beside them did not.
+                HorizontalLayout {
+                    spacing: Space.group;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Space.tight;
+                        Label { text: "Output"; }
+                        ComboBox {
+                            model: root.mode-labels;
+                            current-index <=> root.mode-index;
+                            accessible-label: "Output";
+                            selected => { root.quick-options-changed(); }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Space.tight;
+                        Label { text: "Language"; }
+                        ComboBox {
+                            model: root.language-labels;
+                            current-index <=> root.language-index;
+                            accessible-label: "Language";
+                            selected => { root.quick-options-changed(); }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: Space.tight;
+                    Label {
+                        text: root.phase == Phase.paused
+                            ? "Transcript · paused, edit it and resume" : "Transcript";
+                    }
+                    // Send lives in the transcript's own corner: it acts on
+                    // this text, as it stands.
+                    Rectangle {
+                        vertical-stretch: 1;
+                        TextEdit {
+                            width: 100%;
+                            height: 100%;
+                            text <=> root.transcript;
+                            accessible-label: "Transcript";
+                            read-only: !root.transcript-editable;
+                            wrap: word-wrap;
+                            font-size: Type.body;
+                            placeholder-text: "What you say appears here as you talk";
+                        }
+                        send := Button {
+                            x: parent.width - self.width - Space.row;
+                            y: parent.height - self.height - Space.row;
+                            text: root.send-label;
+                            primary: true;
+                            enabled: !root.busy && root.transcript != "";
+                            clicked => { root.send-clicked(); }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    vertical-stretch: 1.4;
+                    spacing: Space.tight;
+                    Label { text: "Result"; }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        TextEdit {
+                            width: 100%;
+                            height: 100%;
+                            text <=> root.result;
+                            accessible-label: "Result";
+                            wrap: word-wrap;
+                            font-size: Type.reading;
+                            placeholder-text: "The result appears here when you send the transcript";
+                        }
+                        CopyButton {
+                            x: parent.width - self.width - Space.row;
+                            y: Space.row;
+                            enabled: root.result != "";
+                            clicked => { root.copy-result(); }
+                        }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        // ── Settings page ──
+        if root.settings-open: VerticalLayout {
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                HorizontalLayout {
+                    horizontal-stretch: 1000;
+                    max-width: Space.page-max;
+                    // The back arrow's own padding lines its glyph up
+                    // with the page edge below.
+                    padding-left: Space.page-x - 8px;
+                    padding-right: Space.page-x;
+                    padding-top: Space.page-top - 8px;
+                    padding-bottom: Space.row;
+                    spacing: Space.tight;
+                    IconButton {
+                        icon: IconSet.ChevronLeft;
+                        label: "Back";
+                        clicked => { root.settings-open = false; }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Settings";
+                        font-size: Type.reading;
+                        font-weight: 600;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            // The page scrolls; while more is below, the bottom edge
+            // fades and a button offers to go on.
+            Rectangle {
+                vertical-stretch: 1;
+                settings-scroll := ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    HorizontalLayout {
+                        Rectangle { horizontal-stretch: 1; }
+                        VerticalLayout {
+                            horizontal-stretch: 1000;
+                            max-width: Space.page-max;
+                            alignment: start;
+                            padding-left: Space.page-x;
+                            padding-right: Space.page-x;
+                            padding-top: Space.row;
+                            padding-bottom: Space.page-bottom;
+                            spacing: Space.group;
+
+                            GroupBox {
+                                title: "General";
+                                VerticalLayout {
+                                    spacing: Space.row;
+                                    HorizontalLayout {
+                                        spacing: Space.row;
+                                        RowLabel { text: "Theme"; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: root.theme-labels;
+                                            current-index <=> root.theme-index;
+                                            accessible-label: "Theme";
+                                        }
+                                    }
+                                    CheckBox {
+                                        text: "Start hidden in the tray";
+                                        checked <=> root.start-in-tray;
+                                    }
+                                }
+                            }
+
+                            GroupBox {
+                                title: "Recording";
+                                VerticalLayout {
+                                    spacing: Space.row;
+                                    HorizontalLayout {
+                                        spacing: Space.row;
+                                        RowLabel { text: "Microphone"; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: root.device-labels;
+                                            current-index <=> root.device-index;
+                                            accessible-label: "Microphone";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: Space.row;
+                                        RowLabel { text: "Stop after"; }
+                                        SpinBox {
+                                            width: 120px;
+                                            minimum: 10;
+                                            maximum: 1800;
+                                            step-size: 15;
+                                            value <=> root.silence-secs;
+                                            accessible-label: "Seconds of silence before recording stops";
+                                        }
+                                        Label { text: "seconds of silence"; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    VerticalLayout {
+                                        spacing: Space.tight;
+                                        HorizontalLayout {
+                                            spacing: Space.row;
+                                            RowLabel { text: "Shortcut"; }
+                                            ShortcutField {
+                                                horizontal-stretch: 1;
+                                                shortcut: root.hotkey-display;
+                                                capturing <=> root.capturing-shortcut;
+                                                start-capture => { root.shortcut-capture-started(); }
+                                                key(text, ctrl, alt, shift, meta) => {
+                                                    root.shortcut-key(text, ctrl, alt, shift, meta)
+                                                }
+                                                cancel-capture => { root.shortcut-capture-cancelled(); }
+                                            }
+                                        }
+                                        FieldNote {
+                                            text: root.shortcut-error != "" ? root.shortcut-error
+                                                : "Click it, then press a key or a combination. F-keys work alone; Backspace removes it";
+                                            error: root.shortcut-error != "";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: Space.row;
+                                        RowLabel { text: "Shortcut use"; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: root.hotkey-mode-labels;
+                                            current-index <=> root.hotkey-mode-index;
+                                            accessible-label: "Shortcut use";
+                                        }
+                                    }
+                                }
+                            }
+
+                            GroupBox {
+                                title: "Output";
+                                VerticalLayout {
+                                    spacing: Space.row;
+                                    VerticalLayout {
+                                        spacing: Space.tight;
+                                        Label { text: "Style and vocabulary"; }
+                                        TextEdit {
+                                            height: 88px;
+                                            text <=> root.instructions;
+                                            accessible-label: "Style and vocabulary";
+                                            wrap: word-wrap;
+                                            placeholder-text: "e.g. Use bullet points. Terms I use: LiteLLM, Kubernetes, kubectl.";
+                                        }
+                                    }
+                                    CheckBox {
+                                        text: "Copy the result automatically";
+                                        checked <=> root.auto-copy;
+                                    }
+                                    VerticalLayout {
+                                        spacing: Space.tight;
+                                        CheckBox {
+                                            text: "Send the transcript automatically";
+                                            checked <=> root.auto-send;
+                                        }
+                                        Label {
+                                            text: "When recording stops: Stop, releasing the shortcut, or the silence time";
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            GroupBox {
+                                title: "Models";
+                                VerticalLayout {
+                                    spacing: Space.group;
+
+                                    // Summary: a service on the internet, with a key.
+                                    VerticalLayout {
+                                        spacing: Space.row;
+                                        VerticalLayout {
+                                            spacing: Space.tight;
+                                            SubHeading { text: "Summary"; }
+                                            Label {
+                                                text: root.local-server
+                                                    ? "Writes the summary, the clean text and translations with a model on this computer. Nothing leaves it"
+                                                    : "Writes the summary, the clean text and translations. Needs an API key from the service";
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: Space.row;
+                                            RowLabel { text: "Provider"; }
+                                            ComboBox {
+                                                horizontal-stretch: 1;
+                                                model: root.provider-labels;
+                                                current-index <=> root.provider-index;
+                                                accessible-label: "Summary provider";
+                                                selected => { root.provider-switched(self.current-index); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: Space.tight;
+                                            if !root.local-server: HorizontalLayout {
+                                                spacing: Space.row;
+                                                RowLabel { text: "API key"; }
+                                                LineEdit {
+                                                    horizontal-stretch: 1;
+                                                    input-type: password;
+                                                    text <=> root.api-key;
+                                                    accessible-label: "API key";
+                                                    placeholder-text: root.api-key-placeholder;
+                                                }
+                                            }
+                                            if root.local-server: HorizontalLayout {
+                                                spacing: Space.row;
+                                                RowLabel { text: "Server"; }
+                                                LineEdit {
+                                                    horizontal-stretch: 1;
+                                                    text <=> root.server-url;
+                                                    accessible-label: "Server address";
+                                                    placeholder-text: "http://localhost:11434/v1";
+                                                }
+                                            }
+                                            if root.local-server: FieldNote {
+                                                text: "Ollama: localhost:11434/v1 · LM Studio: localhost:1234/v1";
+                                            }
+                                            LinkNote {
+                                                text: root.key-link;
+                                                clicked => { root.open-key-page(); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: Space.tight;
+                                            HorizontalLayout {
+                                                spacing: Space.row;
+                                                RowLabel { text: "Model"; }
+                                                LineEdit {
+                                                    horizontal-stretch: 1;
+                                                    text <=> root.model;
+                                                    accessible-label: "Summary model";
+                                                }
+                                                Button {
+                                                    text: root.fetching-models ? "Fetching…" : "Fetch list";
+                                                    enabled: !root.fetching-models;
+                                                    clicked => { root.fetch-models(); }
+                                                }
+                                            }
+                                            if root.model-error != "": FieldNote {
+                                                text: root.model-error;
+                                                error: true;
+                                            }
+                                            if root.model-choices.length > 0: HorizontalLayout {
+                                                spacing: Space.row;
+                                                Rectangle { width: Space.label-column; }
+                                                ComboBox {
+                                                    horizontal-stretch: 1;
+                                                    // Entry 0 is "Choose from the list…".
+                                                    model: root.model-choices;
+                                                    accessible-label: "Available models";
+                                                    current-index: 0;
+                                                    selected(value) => {
+                                                        if self.current-index > 0 { root.model = value; }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Speech: runs here; download, delete, find on disk.
+                                    VerticalLayout {
+                                        spacing: Space.row;
+                                        VerticalLayout {
+                                            spacing: Space.tight;
+                                            SubHeading { text: "Speech"; }
+                                            Label {
+                                                text: "Turns your voice into the transcript. Runs on this computer, no key needed";
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: Space.tight;
+                                            HorizontalLayout {
+                                                spacing: Space.row;
+                                                RowLabel { text: "Model"; }
+                                                ComboBox {
+                                                    horizontal-stretch: 1;
+                                                    model: [root.speech-model-name];
+                                                    current-index: 0;
+                                                    accessible-label: "Speech model";
+                                                }
+                                            }
+                                            FieldNote {
+                                                text: "25 European languages, English and Spanish included";
+                                            }
+                                            FieldNote { text: root.speech-model-status; }
+                                            if root.speech-model-error != "": FieldNote {
+                                                text: root.speech-model-error;
+                                                error: true;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: Space.row;
+                                            Rectangle { width: Space.label-column; }
+                                            if !root.speech-model-ready: Button {
+                                                text: root.phase == Phase.preparing ? "Downloading…" : "Download now";
+                                                enabled: root.phase == Phase.idle;
+                                                clicked => { root.download-models(); }
+                                            }
+                                            if root.speech-model-ready: Button {
+                                                text: "Delete";
+                                                enabled: root.phase == Phase.idle;
+                                                clicked => { root.delete-models(); }
+                                            }
+                                            Button {
+                                                text: "Open folder";
+                                                clicked => { root.open-models-folder(); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+                if settings-scroll.content-height + settings-scroll.content-y
+                    > settings-scroll.visible-height + 4px: Rectangle {
+                    y: parent.height - self.height;
+                    height: 48px;
+                    background: @linear-gradient(180deg,
+                        Palette.background.transparentize(1) 0%,
+                        Palette.background 85%);
+                    IconButton {
+                        y: parent.height - self.height - 6px;
+                        icon: IconSet.ChevronDown;
+                        label: "Show more settings";
+                        raised: true;
+                        clicked => {
+                            settings-scroll.content-y = max(
+                                settings-scroll.visible-height - settings-scroll.content-height,
+                                settings-scroll.content-y - settings-scroll.visible-height * 0.8);
+                        }
+                    }
+                }
+            }
+
+            // Outside the scroll area: Save is always on screen.
+            Rectangle {
+                height: 1px;
+                background: Palette.border;
+            }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                HorizontalLayout {
+                    horizontal-stretch: 1000;
+                    max-width: Space.page-max;
+                    padding-left: Space.page-x;
+                    padding-right: Space.page-x;
+                    padding-top: Space.row;
+                    padding-bottom: Space.page-bottom;
+                    spacing: Space.row;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.settings-note;
+                        color: root.settings-note-is-error ? Theme.error : Palette.foreground;
+                        font-size: Type.meta;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    Button {
+                        text: "Discard changes";
+                        clicked => { root.revert-settings(); }
+                    }
+                    Button {
+                        text: "Save";
+                        primary: true;
+                        clicked => { root.save-settings(); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+    }
+}
+
+// The tray icon. The native menus draw no check marks, so state is said
+// in words ("Pause" / "Resume recording").
+export component RambleTray inherits SystemTrayIcon {
+    in property <bool> recording;
+    in property <bool> busy;
+    in property <bool> in-session;
+    in property <bool> has-result;
+    callback show-app();
+    callback toggle-recording();
+    callback stop-recording();
+    callback copy-result();
+    callback quit-app();
+
+    icon: root.recording ? @image-url("../assets/tray-rec.png") : @image-url("../assets/tray.png");
+    tooltip: root.recording ? "Ramble · recording" : "Ramble";
+
+    clicked => { root.show-app(); }
+
+    // Only what can be done now: Start outside a session; Pause or
+    // Resume, and Stop, inside one.
+    Menu {
+        if !root.in-session: MenuItem {
+            title: root.busy ? "Working…" : "Start recording";
+            enabled: !root.busy;
+            activated => { root.toggle-recording(); }
+        }
+        if root.in-session: MenuItem {
+            title: root.recording ? "Pause" : "Resume recording";
+            enabled: !root.busy;
+            activated => { root.toggle-recording(); }
+        }
+        if root.in-session: MenuItem {
+            title: "Stop recording";
+            enabled: !root.busy;
+            activated => { root.stop-recording(); }
+        }
+        MenuItem {
+            title: "Copy last result";
+            enabled: root.has-result;
+            activated => { root.copy-result(); }
+        }
+        MenuSeparator { }
+        MenuItem { title: "Show Ramble"; activated => { root.show-app(); } }
+        MenuItem { title: "Quit"; activated => { root.quit-app(); } }
+    }
+}

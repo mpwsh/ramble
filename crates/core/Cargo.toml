@@ -1,0 +1,33 @@
+[package]
+name = "ramble-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Mic capture, voice activity, local transcription and LLM summaries for ramble"
+
+[dependencies]
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+cpal = "0.18"
+rubato = "0.16"
+transcribe-rs = { version = "0.3.12", features = ["onnx", "vad-silero"] }
+ureq = { version = "3.5", features = ["json"] }
+toml = "0.9"
+dirs = "6"
+flate2 = "1"
+tar = "0.4"
+thiserror = "2"
+# transcribe-rs 0.3.12 asks for ort ^2.0.0-rc.12, but rc.15 changed
+# `Session::builder` and breaks it: hold ort where transcribe-rs builds.
+ort = "=2.0.0-rc.12"
+
+[dev-dependencies]
+hound = "3.5"
+env_logger = "0.11"
+
+[lints.rust]
+# A library: the server will build on it too.
+missing_docs = "warn"

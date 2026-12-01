@@ -1,0 +1,49 @@
+[package]
+name = "ramble"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Talk, and get a summary on your clipboard: tray app for Windows, macOS and Linux"
+
+[dependencies]
+ramble-core = { path = "../core" }
+log.workspace = true
+# The winit backend with the Skia and software renderers, the
+# builtin tray, and accessibility (screen readers, VoiceOver). baucord
+# keeps accessibility off on Slint 1.18, where a focus change from an
+# accessibility client could panic the winit adapter (slint-ui/slint#6922);
+# 1.19's adapter takes that borrow with `try_borrow_mut` and defers the
+# actions, so it is on here.
+slint = { version = "1.19", default-features = false, features = [
+  "std",
+  "accessibility",
+  "backend-winit",
+  # Always there: the renderer of builds without Skia (see `skia`), and
+  # the fallback when a GPU surface cannot be made.
+  "renderer-software",
+  "compat-1-2",
+  "system-tray",
+  # Window attributes at creation (the hidden macOS title bar) and
+  # winit's window drag.
+  "unstable-winit-030",
+] }
+arboard = { version = "3.7", default-features = false }
+global-hotkey = "0.10"
+env_logger = "0.11"
+open = "5.4"
+
+[features]
+default = ["skia"]
+# Skia draws text the same way on every platform (and is what baucord
+# ships); FemtoVG's text came out thinner on macOS. Off, the app draws
+# with Slint's software renderer: for Windows on ARM, which has no
+# prebuilt Skia (release.yml builds it with --no-default-features).
+skia = ["slint/renderer-skia"]
+
+[build-dependencies]
+# The icon and version details inside ramble.exe.
+winresource = "0.1"
+slint-build = "1.19"
+# Lucide icons as Slint paths, mounted as the `@lucide` library (as in baucord).
+lucide-slint = "1.84"

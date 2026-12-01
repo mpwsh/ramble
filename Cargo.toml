@@ -1,0 +1,21 @@
+[workspace]
+members = ["crates/core", "crates/desktop"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.88"
+
+[workspace.dependencies]
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+crossbeam-channel = "0.5"
+
+# What releases ship (.github/workflows/release.yml): release, without
+# the symbol tables, which are most of a debug-free binary's size.
+[profile.dist]
+inherits = "release"
+strip = "symbols"

@@ -1,0 +1,336 @@
+# Builds Ramble for Windows, macOS and Linux, on x86_64 and arm64, when a
+# version tag is pushed (or a release is created with a new tag, which
+# pushes one), and attaches the downloads to that tag's GitHub release:
+#
+#   ramble-v<version>-windows-amd64.zip     ramble.exe
+#   ramble-v<version>-windows-arm64.zip     ramble.exe (software renderer)
+#   ramble-v<version>-macos.dmg             Ramble.app, universal
+#   ramble-v<version>-linux-amd64.tar.gz    ramble, .desktop entry, icon
+#   ramble-v<version>-linux-arm64.tar.gz
+#   SHA256SUMS
+#
+# The tag must be the workspace version: v0.2.0 for version = "0.2.0".
+#
+# macOS signing is optional, with the secrets baucord uses: without them
+# the app is signed ad hoc. MACOS_DEVELOPER_ID_P12_BASE64 and
+# MACOS_DEVELOPER_ID_PASSWORD sign it with a Developer ID; with
+# ASC_API_KEY_P8_BASE64, ASC_API_KEY_ID and ASC_API_ISSUER_ID as well it
+# is notarized.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # The ONNX Runtime the Intel Mac build compiles: ort 2.0.0-rc.12 needs
+  # 1.24, and Microsoft no longer publishes 1.24 for Intel Macs.
+  ORT_VERSION: "1.24.2"
+  # ONNX Runtime 1.24 is built for macOS 14; the app asks for the same.
+  MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        name: The tag is the workspace version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::tag $TAG is not the workspace version v$VERSION: bump Cargo.toml or retag"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  # Format, lints and tests on the tagged commit. Nothing is published
+  # unless they pass.
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libfontconfig1-dev libfreetype6-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: check
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-24.04
+            # Built in 22.04, so the binary runs on glibc 2.35 and newer.
+            container: ubuntu:22.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            container: ubuntu:22.04
+            target: aarch64-unknown-linux-gnu
+          - name: windows-amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            # No prebuilt Skia for Windows on ARM: Slint's software
+            # renderer draws instead (crates/desktop/Cargo.toml, `skia`).
+            cargo_flags: --no-default-features
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macos-amd64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            ort_from_source: true
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        # curl: skia-bindings fetches its prebuilt Skia with it. clang,
+        # python3, ninja and git: what it needs if it has to build Skia.
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git pkg-config \
+            libasound2-dev libfontconfig1-dev libfreetype6-dev \
+            clang python3 ninja-build
+
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # ── ONNX Runtime from source (Intel Mac) ─────────────────────────
+      # Only the static libraries are kept, in the layout ort-sys reads
+      # from ORT_LIB_LOCATION (<dir>/Release/libonnxruntime_*.a and
+      # <dir>/Release/_deps/...).
+      - name: Restore ONNX Runtime
+        if: matrix.ort_from_source
+        id: ort-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/ort
+          key: ort-${{ env.ORT_VERSION }}-${{ matrix.target }}-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-v1
+
+      - name: Build ONNX Runtime ${{ env.ORT_VERSION }} (Intel Mac)
+        if: matrix.ort_from_source && steps.ort-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "v$ORT_VERSION" --recurse-submodules --shallow-submodules \
+            https://github.com/microsoft/onnxruntime.git "$RUNNER_TEMP/onnxruntime"
+          cd "$RUNNER_TEMP/onnxruntime"
+          python3 tools/ci_build/build.py \
+            --build_dir build/MacOS --config Release --parallel \
+            --skip_tests --skip_submodule_sync --compile_no_warning_as_error \
+            --osx_arch x86_64 --apple_deploy_target "$MACOSX_DEPLOYMENT_TARGET" \
+            --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF
+          mkdir -p ~/ort/Release
+          rsync -a --include='*/' --include='*.a' --exclude='*' --prune-empty-dirs \
+            build/MacOS/Release/ ~/ort/Release/
+          ls ~/ort/Release/*.a
+
+      - name: Save ONNX Runtime
+        if: matrix.ort_from_source && steps.ort-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/ort
+          key: ort-${{ env.ORT_VERSION }}-${{ matrix.target }}-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-v1
+
+      - name: Use the built ONNX Runtime
+        if: matrix.ort_from_source
+        run: echo "ORT_LIB_LOCATION=$HOME/ort" >> "$GITHUB_ENV"
+
+      # ── Build ────────────────────────────────────────────────────────
+      - name: Build
+        run: cargo build --locked --profile dist -p ramble --target ${{ matrix.target }} ${{ matrix.cargo_flags }}
+
+      - name: Show what the binary links (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          BIN="target/${{ matrix.target }}/dist/ramble"
+          if [ "$RUNNER_OS" = Linux ]; then
+            DEPS="$(ldd "$BIN")"
+            echo "$DEPS"
+            if grep -q "not found" <<<"$DEPS"; then
+              echo "::error::ramble needs a library this system does not have"
+              exit 1
+            fi
+          else
+            otool -L "$BIN"
+            if otool -L "$BIN" | grep -E "onnxruntime|/usr/local/|/opt/homebrew/"; then
+              echo "::error::ramble links ONNX Runtime or a Homebrew library dynamically; it would not run on another Mac"
+              exit 1
+            fi
+          fi
+
+      # ── Package ──────────────────────────────────────────────────────
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          NAME="ramble-v${{ needs.version.outputs.version }}-${{ matrix.name }}"
+          mkdir -p "dist/$NAME"
+          cp "target/${{ matrix.target }}/dist/ramble" "dist/$NAME/"
+          cp packaging/linux/ramble.desktop packaging/linux/ramble.png "dist/$NAME/"
+          tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "ramble-v${{ needs.version.outputs.version }}-${{ matrix.name }}"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path "target\${{ matrix.target }}\dist\ramble.exe" -DestinationPath "dist\$name.zip"
+
+      - name: Keep the binary for the app bundle (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/dist/ramble" "dist/ramble-${{ matrix.name }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/ramble-macos-*
+          if-no-files-found: error
+
+  # One universal Ramble.app from the two macOS builds, in a disk image.
+  macos-app:
+    needs: [version, build]
+    runs-on: macos-latest
+    env:
+      DEVID_P12_B64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: bins
+          pattern: macos-*
+          merge-multiple: true
+
+      - name: Install the Developer ID certificate
+        if: env.DEVID_P12_B64 != ''
+        env:
+          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/ramble-devid.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
+          echo "$DEVID_P12_B64" | base64 --decode > "$RUNNER_TEMP/devid.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/devid.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/devid.p12"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | awk '/"Developer ID Application: / { print $2; exit }')"
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::the .p12 holds no \"Developer ID Application\" identity with its private key"
+            exit 1
+          fi
+          { echo "KEYCHAIN=$KEYCHAIN"; echo "SIGN_IDENTITY=$IDENTITY"; } >> "$GITHUB_ENV"
+
+      - name: Install the App Store Connect API key
+        if: env.SIGN_IDENTITY != ''
+        env:
+          ASC_KEY_B64: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ASC_KEY_B64" ] || [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ]; then
+            echo "::notice::no App Store Connect API key: the app is signed but not notarized"
+            exit 0
+          fi
+          KEY="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          (umask 077 && echo "$ASC_KEY_B64" | base64 --decode > "$KEY")
+          {
+            echo "ASC_KEY_PATH=$KEY"
+            echo "ASC_KEY_ID=$ASC_KEY_ID"
+            echo "ASC_ISSUER_ID=$ASC_ISSUER_ID"
+            echo "NOTARIZE=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Build Ramble.app and the disk image
+        run: |
+          bash packaging/macos/package.sh "${{ needs.version.outputs.version }}" \
+            bins/ramble-macos-arm64 bins/ramble-macos-amd64 out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-dmg
+          path: out/ramble-v${{ needs.version.outputs.version }}-macos.dmg
+          if-no-files-found: error
+
+      - name: Delete the keychain and the key
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN:-}" ]; then security delete-keychain "$KEYCHAIN" || true; fi
+          if [ -n "${ASC_KEY_PATH:-}" ]; then rm -f "$ASC_KEY_PATH"; fi
+
+  release:
+    needs: [version, check, build, macos-app]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd artifacts
+          rm -f ramble-macos-*
+          sha256sum -- *.zip *.tar.gz *.dmg > SHA256SUMS
+          cat SHA256SUMS
+      # Attaches to the tag's release, creating it if there is none yet.
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Ramble ${{ needs.version.outputs.version }}
+          generate_release_notes: true
+          files: |
+            artifacts/*.zip
+            artifacts/*.tar.gz
+            artifacts/*.dmg
+            artifacts/SHA256SUMS
