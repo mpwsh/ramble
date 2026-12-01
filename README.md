@@ -18,7 +18,7 @@ Each release has a download for every desktop:
 | System | File | |
 |---|---|---|
 | macOS 14+ (Apple silicon and Intel) | `ramble-v…-macos.dmg` | open it, drag Ramble into Applications |
-| Windows 10/11, x64 | `ramble-v…-windows-amd64.zip` | unzip, double-click `ramble.exe` |
+| Windows 10/11, x64 | `ramble-v…-windows-amd64.zip` | unzip, double-click `ramble.exe` (keep `DirectML.dll` beside it) |
 | Windows 11 on ARM | `ramble-v…-windows-arm64.zip` | the same |
 | Linux x64 / arm64 (glibc 2.35+) | `ramble-v…-linux-amd64.tar.gz` / `-arm64` | below |
 

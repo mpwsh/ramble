@@ -2,8 +2,8 @@
 # version tag is pushed (or a release is created with a new tag, which
 # pushes one), and attaches the downloads to that tag's GitHub release:
 #
-#   ramble-v<version>-windows-amd64.zip     ramble.exe
-#   ramble-v<version>-windows-arm64.zip     ramble.exe (software renderer)
+#   ramble-v<version>-windows-amd64.zip     ramble.exe, DirectML.dll
+#   ramble-v<version>-windows-arm64.zip     the same, software renderer
 #   ramble-v<version>-macos.dmg             Ramble.app, universal
 #   ramble-v<version>-linux-amd64.tar.gz    ramble, .desktop entry, icon
 #   ramble-v<version>-linux-arm64.tar.gz
@@ -115,12 +115,14 @@ jobs:
         if: runner.os == 'Linux'
         env:
           DEBIAN_FRONTEND: noninteractive
-        # curl: skia-bindings fetches its prebuilt Skia with it. clang,
-        # python3, ninja and git: what it needs if it has to build Skia.
+        # curl: skia-bindings fetches its prebuilt Skia with it. libssl-dev:
+        # ort-sys's build script downloads ONNX Runtime over native TLS
+        # (the app itself does not link OpenSSL). clang, python3, ninja
+        # and git: what skia-bindings needs if it has to build Skia.
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl git pkg-config \
+            build-essential ca-certificates curl git pkg-config libssl-dev \
             libasound2-dev libfontconfig1-dev libfreetype6-dev \
             clang python3 ninja-build
 
@@ -148,10 +150,19 @@ jobs:
 
       - name: Build ONNX Runtime ${{ env.ORT_VERSION }} (Intel Mac)
         if: matrix.ort_from_source && steps.ort-cache.outputs.cache-hit != 'true'
+        env:
+          # Any git the build still runs fails at once instead of asking.
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "v$ORT_VERSION" --recurse-submodules --shallow-submodules \
-            https://github.com/microsoft/onnxruntime.git "$RUNNER_TEMP/onnxruntime"
+          # The release's source tarball, not a git clone: its dependencies
+          # come from cmake/deps.txt as downloads, and git cannot stop to
+          # ask for credentials (a clone with submodules did, on a
+          # runner with no terminal).
+          mkdir -p "$RUNNER_TEMP/onnxruntime"
+          curl -fsSL --retry 3 \
+            "https://github.com/microsoft/onnxruntime/archive/refs/tags/v$ORT_VERSION.tar.gz" \
+            | tar -xz --strip-components 1 -C "$RUNNER_TEMP/onnxruntime"
           cd "$RUNNER_TEMP/onnxruntime"
           python3 tools/ci_build/build.py \
             --build_dir build/MacOS --config Release --parallel \
@@ -175,6 +186,18 @@ jobs:
         run: echo "ORT_LIB_LOCATION=$HOME/ort" >> "$GITHUB_ENV"
 
       # ── Build ────────────────────────────────────────────────────────
+      # On Windows ort-sys copies DirectML.dll (its ONNX Runtime is built
+      # with DirectML) into <dir>, <dir>/examples and <dir>/deps, with
+      # <dir> counted three levels up from its OUT_DIR. Under Cargo's
+      # current build-dir layout that lands in .../dist/build, where
+      # examples/ does not exist, and the copy panics. Making the
+      # folders first, for either layout, lets it through.
+      - name: Make the folders ort-sys copies DLLs into
+        run: |
+          for d in "target/${{ matrix.target }}/dist" "target/${{ matrix.target }}/dist/build"; do
+            mkdir -p "$d/examples" "$d/deps"
+          done
+
       - name: Build
         run: cargo build --locked --profile dist -p ramble --target ${{ matrix.target }} ${{ matrix.cargo_flags }}
 
@@ -212,8 +235,16 @@ jobs:
         shell: pwsh
         run: |
           $name = "ramble-v${{ needs.version.outputs.version }}-${{ matrix.name }}"
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path "target\${{ matrix.target }}\dist\ramble.exe" -DestinationPath "dist\$name.zip"
+          New-Item -ItemType Directory -Force "dist\$name" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\dist\ramble.exe" "dist\$name\"
+          # ramble.exe imports DirectML.dll (ONNX Runtime's Windows build
+          # links it). The copy ort-sys downloaded goes next to the exe:
+          # Windows' own is older than the one it was built against.
+          $dml = Get-ChildItem -Recurse -Filter DirectML.dll "target\${{ matrix.target }}\dist" |
+            Select-Object -First 1
+          if (-not $dml) { throw "DirectML.dll not found under target\${{ matrix.target }}\dist" }
+          Copy-Item $dml.FullName "dist\$name\"
+          Compress-Archive -Path "dist\$name\*" -DestinationPath "dist\$name.zip"
 
       - name: Keep the binary for the app bundle (macOS)
         if: runner.os == 'macOS'
