@@ -122,14 +122,38 @@ struct Opened {
     info: DeviceInfo,
 }
 
-/// The microphone would not open: say which, and the usual fix. The
-/// OS's reason goes to the log.
-fn cannot_open(device_name: &str, e: &dyn std::fmt::Display) -> Error {
-    log::warn!("opening {device_name}: {e}");
-    Error::Audio(format!(
-        "Could not open {device_name}. Check that Ramble may use the microphone \
-         in your system's privacy settings, then record again."
-    ))
+/// The microphone would not open: say which, and the likely fix for
+/// the OS's reason. The reason itself goes to the log.
+fn cannot_open(device_name: &str, e: &cpal::Error) -> Error {
+    log::warn!("opening {device_name}: {e} ({:?})", e.kind());
+    Error::Audio(match e.kind() {
+        cpal::ErrorKind::PermissionDenied => format!(
+            "Ramble may not use {device_name}. Allow it in your system's privacy \
+             settings, then record again."
+        ),
+        cpal::ErrorKind::DeviceBusy => format!(
+            "Another app has {device_name} to itself. Close that app, or turn off \
+             its exclusive use of the mic, then record again."
+        ),
+        cpal::ErrorKind::DeviceNotAvailable => format!(
+            "{device_name} is not available. Check that it is connected, then record again."
+        ),
+        _ => format!(
+            "Could not open {device_name}. Pick another microphone in Settings, or \
+             restart Ramble and record again."
+        ),
+    })
+}
+
+/// Whether a stream error ends the recording. Glitches (a buffer the
+/// app or the OS missed: common when another app shares the mic), a
+/// rerouted default device and a refused real-time priority all leave
+/// the stream running.
+fn is_fatal(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
 }
 
 fn open(name: &str, tx: Sender<Chunk>) -> Result<Opened, Error> {
@@ -182,6 +206,7 @@ where
 {
     let err_tx = tx.clone();
     let mut warned = false;
+    let mut glitches: u32 = 0;
     device.build_input_stream::<T, _, _>(
         *config,
         move |data: &[T], _| {
@@ -197,8 +222,17 @@ where
             }
         },
         move |e| {
-            log::error!("input stream: {e}");
-            let _ = err_tx.try_send(Chunk::Failed(e.to_string()));
+            if is_fatal(e.kind()) {
+                log::error!("input stream: {e}");
+                let _ = err_tx.try_send(Chunk::Failed(e.to_string()));
+            } else {
+                // The first, then every hundredth: a shared mic can glitch
+                // often, and each one is harmless.
+                glitches += 1;
+                if glitches == 1 || glitches.is_multiple_of(100) {
+                    log::warn!("input stream, carrying on: {e} (×{glitches})");
+                }
+            }
         },
         None,
     )
@@ -227,6 +261,15 @@ mod tests {
     fn downmixes_stereo_to_mean() {
         let stereo = [0.5f32, -0.5, 1.0, 0.0];
         assert_eq!(downmix(&stereo, 2), vec![0.0, 0.5]);
+    }
+
+    #[test]
+    fn glitches_do_not_end_a_recording() {
+        assert!(!is_fatal(cpal::ErrorKind::Xrun));
+        assert!(!is_fatal(cpal::ErrorKind::DeviceChanged));
+        assert!(!is_fatal(cpal::ErrorKind::RealtimeDenied));
+        assert!(is_fatal(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(is_fatal(cpal::ErrorKind::StreamInvalidated));
     }
 
     #[test]

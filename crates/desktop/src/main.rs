@@ -33,6 +33,7 @@ fn main() {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,ort=warn,transcribe_rs=warn"),
     )
+    .target(env_logger::Target::Pipe(Box::new(LogSink::open())))
     .init();
 
     // Before the first window exists: the title bar is set at creation.
@@ -1322,6 +1323,44 @@ impl App {
                     .set_shortcut_error(format!("{words} is taken. Pick another shortcut.").into());
             }
         }
+    }
+}
+
+/// The log's destination: stderr, and a file the user can find and send
+/// (a Windows build has no console, so stderr alone goes nowhere).
+struct LogSink {
+    file: Option<std::fs::File>,
+}
+
+impl LogSink {
+    /// This run's log file, the last run's kept as `ramble.old.log`. No
+    /// file when the folder cannot be made: stderr still gets it all.
+    fn open() -> Self {
+        let file = Config::log_path().and_then(|path| {
+            std::fs::create_dir_all(path.parent()?).ok()?;
+            let _ = std::fs::rename(&path, path.with_file_name("ramble.old.log"));
+            std::fs::File::create(&path).ok()
+        });
+        Self { file }
+    }
+}
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Some(f) = self.file.as_mut()
+            && f.write_all(buf).is_err()
+        {
+            self.file = None;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(f) = self.file.as_mut() {
+            let _ = f.flush();
+        }
+        std::io::stderr().flush()
     }
 }
 

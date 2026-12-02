@@ -249,6 +249,14 @@ cargo run --release -p ramble-core --example transcribe_wav -- talk.wav
   app.
 - Linux: the tray icon needs a D-Bus session (StatusNotifier). Without
   one, Ramble runs with its window only.
+- Logs: each run writes `ramble.log`, and keeps the previous run's as
+  `ramble.old.log`. They're in `%LOCALAPPDATA%\ramble` on Windows,
+  `~/Library/Application Support/ramble` on macOS and
+  `~/.local/share/ramble` on Linux. Set `RUST_LOG=debug` for more.
+- Sharing the mic: Ramble opens it in shared mode, so it records while a
+  call app is using the same mic. It fails only when the other app has
+  taken the mic for itself (exclusive mode), or has muted the device
+  itself rather than just its own call.
 
 ## Licenses
 

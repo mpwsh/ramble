@@ -346,6 +346,14 @@ impl Config {
         dirs::config_dir().map(|d| d.join("ramble").join("config.toml"))
     }
 
+    /// Where this run's log goes: `%LOCALAPPDATA%\ramble\ramble.log` on
+    /// Windows, `~/Library/Application Support/ramble/` on macOS,
+    /// `~/.local/share/ramble/` on Linux. The last run's is kept beside
+    /// it as `ramble.old.log`.
+    pub fn log_path() -> Option<PathBuf> {
+        dirs::data_local_dir().map(|d| d.join("ramble").join("ramble.log"))
+    }
+
     /// The saved settings, or the defaults when there are none yet. A
     /// file that does not parse is kept aside as `config.toml.bad`
     /// rather than silently overwritten on the next save.
