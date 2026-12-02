@@ -4,19 +4,25 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::http::{agent, net_err, read_json};
+use super::http::{agent, env_base, net_err, read_json};
+use super::request::MAX_OUTPUT_TOKENS;
 use super::{Completion, Request, Usage};
 use crate::Error;
 
-const DEFAULT_BASE: &str = "https://api.anthropic.com/v1";
-
-/// `ANTHROPIC_BASE_URL` if set (a proxy, or a test server), else the public API.
+/// `ANTHROPIC_BASE_URL` if set (a proxy, or a test server), else the
+/// public API. Read as Anthropic's SDKs read it: the server, to which
+/// `/v1` is added.
 fn base() -> String {
-    std::env::var("ANTHROPIC_BASE_URL")
-        .ok()
-        .map(|b| b.trim_end_matches('/').to_owned())
-        .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE.to_owned())
+    with_v1(&env_base("ANTHROPIC_BASE_URL", "https://api.anthropic.com"))
+}
+
+/// `base` ending in `/v1`, whether or not it was written with it.
+fn with_v1(base: &str) -> String {
+    if base.ends_with("/v1") {
+        base.to_owned()
+    } else {
+        format!("{base}/v1")
+    }
 }
 const VERSION: &str = "2023-06-01";
 const SERVICE: &str = "Anthropic";
@@ -28,7 +34,7 @@ pub(super) fn complete(req: &Request) -> Result<Completion, Error> {
 pub(super) fn complete_at(base: &str, req: &Request) -> Result<Completion, Error> {
     let body = json!({
         "model": req.model,
-        "max_tokens": 8192,
+        "max_tokens": MAX_OUTPUT_TOKENS,
         "system": req.system,
         "messages": [{ "role": "user", "content": req.transcript }],
     });
@@ -37,11 +43,12 @@ pub(super) fn complete_at(base: &str, req: &Request) -> Result<Completion, Error
         .header("x-api-key", &req.api_key)
         .header("anthropic-version", VERSION)
         .send_json(&body)
-        .map_err(|e| net_err(SERVICE, e))?;
+        .map_err(|e| net_err(SERVICE, &e))?;
     let json = read_json(resp, SERVICE)?;
     Ok(Completion {
         text: text_of(&json),
         usage: usage_of(&json),
+        truncated: json["stop_reason"] == "max_tokens",
     })
 }
 
@@ -78,7 +85,7 @@ pub(super) fn list_models_at(base: &str, api_key: &str) -> Result<Vec<String>, E
         .header("x-api-key", api_key)
         .header("anthropic-version", VERSION)
         .call()
-        .map_err(|e| net_err(SERVICE, e))?;
+        .map_err(|e| net_err(SERVICE, &e))?;
     let json = read_json(resp, SERVICE)?;
     Ok(json["data"]
         .as_array()
@@ -105,5 +112,14 @@ mod tests {
             ]
         });
         assert_eq!(text_of(&json), "Hola mundo");
+    }
+
+    #[test]
+    fn the_sdks_base_url_gets_v1_added_once() {
+        assert_eq!(with_v1("https://proxy.example"), "https://proxy.example/v1");
+        assert_eq!(
+            with_v1("https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1"
+        );
     }
 }

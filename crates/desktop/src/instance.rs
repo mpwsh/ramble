@@ -13,18 +13,26 @@
 //! answering, took it for a running Ramble and quit, and the app closed
 //! and never came back (baucord 1.2.0).
 //!
-//! The socket is a named pipe on Windows, an abstract-namespace socket
-//! on Linux and a file under `/tmp` elsewhere. The newcomer always
-//! knocks before binding: a live copy answers the same way everywhere,
-//! while a refused bind means different things per OS (a stale file on
-//! macOS, a held pipe name on Windows).
+//! The socket is a named pipe on Windows and a socket file in a folder
+//! only this user can write elsewhere: `$XDG_RUNTIME_DIR` on Linux, the
+//! app's data folder on macOS (and on Linux without one). A shared name
+//! (Linux's abstract namespace, `/tmp`) let another account on the same
+//! machine take the name first, and every launch then knocked on a
+//! stranger and quit. The newcomer always knocks before binding: a live
+//! copy answers the same way everywhere, while a refused bind means
+//! different things per OS (a stale file after a crash, a held pipe
+//! name on Windows).
 
 use std::io::prelude::*;
 use std::io::{self, BufReader};
 use std::time::{Duration, Instant};
 
+#[cfg(not(windows))]
+use interprocess::local_socket::GenericFilePath;
+#[cfg(windows)]
+use interprocess::local_socket::GenericNamespaced;
 use interprocess::local_socket::prelude::*;
-use interprocess::local_socket::{GenericNamespaced, Listener, ListenerOptions, Name, Stream};
+use interprocess::local_socket::{Listener, ListenerOptions, Name, Stream};
 
 /// Set by the updater on the copy it starts after installing: the copy
 /// still answering the socket is the one exiting to make way.
@@ -68,7 +76,7 @@ pub fn claim(on_show: impl Fn() + Send + 'static) -> Claim {
         }
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
             // Nobody answered, yet the name is taken: a stale socket
-            // file from a crash (macOS). Take it over.
+            // file from a crash. Take it over.
             if let Ok(listener) = ListenerOptions::new()
                 .name(name)
                 .try_overwrite(true)
@@ -104,18 +112,32 @@ fn wait_for_previous(name: &Name<'static>) {
     }
 }
 
-/// `ramble-<user>.sock`: one per user, so two people on one machine
-/// each get their own Ramble.
+/// `ramble-<user>` as a named pipe: pipe names are per session on
+/// Windows, and the user name keeps two accounts apart under one
+/// session's terminal services.
+#[cfg(windows)]
 fn socket_name() -> io::Result<Name<'static>> {
-    let user = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_default();
-    // Only what every socket namespace accepts.
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    // Only what every pipe name accepts.
     let user: String = user
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
     format!("ramble-{user}.sock").to_ns_name::<GenericNamespaced>()
+}
+
+/// `ramble.sock` in a folder only this user can write (see the module's
+/// notes).
+#[cfg(not(windows))]
+fn socket_name() -> io::Result<Name<'static>> {
+    let dir = dirs::runtime_dir()
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("ramble")))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no per-user folder"))?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir
+        .join("ramble.sock")
+        .to_fs_name::<GenericFilePath>()?
+        .into_owned())
 }
 
 /// Asks the running copy to show its window.

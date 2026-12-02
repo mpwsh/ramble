@@ -11,8 +11,11 @@
 //! [`Event::Text`] and never sends the whole text back, so whatever the
 //! person deleted or fixed while paused stays deleted and fixed.
 //! Stopping never calls the LLM; [`Engine::summarize`] does, with the
-//! transcript the UI hands it.
+//! transcript the UI hands it. The request runs on a thread of its own,
+//! so the controller stays free: [`Engine::stop`] drops a request that
+//! is taking too long, and [`Engine::start`] records at once.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,10 +23,11 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, bounded, never, select, unbounded};
 use transcribe_rs::onnx::Quantization;
 use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
+use transcribe_rs::vad::Vad;
 
 use crate::Error;
 use crate::capture::{self, Chunk};
-use crate::config::Config;
+use crate::config::{Config, MIN_SILENCE_STOP_SECS};
 use crate::llm;
 use crate::models;
 use crate::segmenter::{Segmenter, To16k, best_vad, smoothed};
@@ -42,7 +46,8 @@ pub enum State {
     Paused,
     /// The mic just closed; the last words are being transcribed.
     Finishing,
-    /// Waiting for the LLM.
+    /// Waiting for the LLM. [`Engine::stop`] gives up on it;
+    /// [`Engine::start`] gives up on it and records.
     Summarizing,
 }
 
@@ -69,6 +74,8 @@ pub enum Event {
     /// Mic level 0..1, about ten times a second while listening.
     Level(f32),
     /// Seconds without speech, once a second while listening.
+    /// (The level, above, comes ten times a second: a UI that isn't
+    /// showing can drop it.)
     Quiet {
         /// Seconds since speech was last heard.
         secs: u32,
@@ -111,11 +118,14 @@ pub enum Event {
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
 enum Cmd {
-    Start(Box<Config>),
+    Start {
+        input_device: String,
+        stop_after_secs: u32,
+    },
     Pause,
     Resume,
     Stop,
-    Summarize(Box<Config>, String),
+    Summarize(Box<Result<llm::Request, Error>>),
     Preload,
     DownloadModels,
     DeleteModels,
@@ -143,9 +153,15 @@ impl Engine {
         Self { tx }
     }
 
-    /// Starts a session with `cfg`'s device and silence timeout.
-    pub fn start(&self, cfg: Config) {
-        let _ = self.tx.send(Cmd::Start(Box::new(cfg)));
+    /// Starts a session on `input_device` ("" for the system default)
+    /// that stops by itself after `stop_after_secs` without speech (at
+    /// least [`MIN_SILENCE_STOP_SECS`]). A result still being written
+    /// is given up.
+    pub fn start(&self, input_device: String, stop_after_secs: u32) {
+        let _ = self.tx.send(Cmd::Start {
+            input_device,
+            stop_after_secs,
+        });
     }
 
     /// Closes the mic but keeps the session: what was said so far is
@@ -160,15 +176,20 @@ impl Engine {
     }
 
     /// Ends the session; [`Event::Stopped`] follows once every word is
-    /// transcribed. Nothing goes to the LLM.
+    /// transcribed. Nothing goes to the LLM. With no session but a
+    /// result being written, gives up on the result.
     pub fn stop(&self) {
         let _ = self.tx.send(Cmd::Stop);
     }
 
-    /// Sends `transcript` to the LLM under `cfg`'s mode, language and
-    /// provider; the answer comes as [`Event::Result`]. Only when idle.
-    pub fn summarize(&self, cfg: Config, transcript: String) {
-        let _ = self.tx.send(Cmd::Summarize(Box::new(cfg), transcript));
+    /// Sends `transcript` to the LLM with `cfg`'s prompt, language and
+    /// provider; [`Event::State`] goes to [`State::Summarizing`] at once,
+    /// even when the request can't be made, and the answer comes as
+    /// [`Event::Result`] (or [`Event::Error`]), then [`State::Idle`].
+    /// Only when no session is open.
+    pub fn summarize(&self, cfg: &Config, transcript: String) {
+        let request = llm::Request::from_config(cfg, &transcript);
+        let _ = self.tx.send(Cmd::Summarize(Box::new(request)));
     }
 
     /// Loads the speech model in the background, if it is on disk, so
@@ -209,6 +230,15 @@ enum Job {
     Preload,
 }
 
+/// Loads Parakeet from the models folder.
+fn load_model() -> Result<ParakeetModel, String> {
+    let started = Instant::now();
+    let model = ParakeetModel::load(&models::parakeet_dir(), &Quantization::Int8)
+        .map_err(|e| e.to_string())?;
+    log::info!("Parakeet loaded in {:.1?}", started.elapsed());
+    Ok(model)
+}
+
 /// Owns the model; transcribes segments in order.
 fn stt_worker(rx: &Receiver<Job>, sink: &Sink) {
     let mut model: Option<ParakeetModel> = None;
@@ -221,10 +251,8 @@ fn stt_worker(rx: &Receiver<Job>, sink: &Sink) {
                 let result = if model.is_some() {
                     Ok(())
                 } else {
-                    let started = Instant::now();
-                    match ParakeetModel::load(&models::parakeet_dir(), &Quantization::Int8) {
+                    match load_model() {
                         Ok(m) => {
-                            log::info!("Parakeet loaded in {:.1?}", started.elapsed());
                             model = Some(m);
                             Ok(())
                         }
@@ -275,10 +303,8 @@ fn stt_worker(rx: &Receiver<Job>, sink: &Sink) {
             }
             Job::Preload => {
                 if model.is_none() && models::parakeet_ready() {
-                    let started = Instant::now();
-                    match ParakeetModel::load(&models::parakeet_dir(), &Quantization::Int8) {
+                    match load_model() {
                         Ok(m) => {
-                            log::info!("Parakeet preloaded in {:.1?}", started.elapsed());
                             model = Some(m);
                             sink(Event::ModelReady);
                         }
@@ -296,10 +322,22 @@ fn stt_worker(rx: &Receiver<Job>, sink: &Sink) {
 /// An open session. `live` is there while the mic is open, and gone
 /// while paused.
 struct Session {
-    cfg: Box<Config>,
+    /// The microphone to open again on resume.
+    input_device: String,
     stop_after_secs: u32,
     live: Option<Live>,
 }
+
+/// A result being written, on its own thread.
+struct Pending {
+    /// Which request this is: a newer one, or a stop, makes this one's
+    /// answer arrive to no one.
+    id: u64,
+    started: Instant,
+}
+
+/// A finished request, from its thread: its id and what came back.
+type Done = (u64, Result<llm::Completion, Error>);
 
 /// The open mic and what turns its audio into segments.
 struct Live {
@@ -315,6 +353,10 @@ struct Controller {
     /// The transcription thread's queue. Dropping it, with the
     /// controller, ends that thread too.
     stt: Sender<Job>,
+    /// The voice detector between recordings, so Silero is loaded once
+    /// rather than on every start and resume. Dropped when the models
+    /// change.
+    vad: RefCell<Option<Box<dyn Vad>>>,
 }
 
 impl Controller {
@@ -325,7 +367,11 @@ impl Controller {
             .name("ramble-stt".into())
             .spawn(move || stt_worker(&stt_rx, &worker_sink))
             .expect("the OS starts the transcription thread");
-        Self { sink, stt }
+        Self {
+            sink,
+            stt,
+            vad: RefCell::new(None),
+        }
     }
 
     fn emit(&self, e: Event) {
@@ -334,6 +380,9 @@ impl Controller {
 
     fn run(self, rx: &Receiver<Cmd>) {
         let mut session: Option<Session> = None;
+        let mut summary: Option<Pending> = None;
+        let mut next_id = 0u64;
+        let (done_tx, done_rx) = unbounded::<Done>();
         loop {
             let audio = session
                 .as_ref()
@@ -341,9 +390,12 @@ impl Controller {
                 .map_or_else(never, |l| l.capture.rx.clone());
             select! {
                 recv(rx) -> cmd => match cmd {
-                    Ok(Cmd::Start(cfg)) => {
+                    Ok(Cmd::Start { input_device, stop_after_secs }) => {
                         if session.is_none() {
-                            session = self.begin(cfg);
+                            if summary.take().is_some() {
+                                log::info!("a new recording started: the result is dropped");
+                            }
+                            session = self.begin(input_device, stop_after_secs);
                         }
                     }
                     Ok(Cmd::Pause) => {
@@ -366,28 +418,41 @@ impl Controller {
                     Ok(Cmd::Stop) => {
                         if let Some(s) = session.take() {
                             self.finish(s, StopReason::Asked);
+                        } else if summary.take().is_some() {
+                            log::info!("result given up");
+                            self.emit(Event::Status("Stopped".into()));
+                            self.emit(Event::State(State::Idle));
                         }
                     }
-                    Ok(Cmd::Summarize(cfg, transcript)) => {
+                    Ok(Cmd::Summarize(request)) => {
                         if session.is_none() {
-                            self.summarize(&cfg, &transcript);
-                            self.emit(Event::State(State::Idle));
+                            next_id += 1;
+                            summary = self.summarize(*request, next_id, &done_tx);
                         }
                     }
                     Ok(Cmd::Preload) => {
                         let _ = self.stt.send(Job::Preload);
                     }
                     Ok(Cmd::DownloadModels) => {
-                        if session.is_none() {
+                        if session.is_none() && summary.is_none() {
                             self.download_models();
                         }
                     }
                     Ok(Cmd::DeleteModels) => {
-                        if session.is_none() {
+                        if session.is_none() && summary.is_none() {
                             self.delete_models();
                         }
                     }
                     Err(_) => return,
+                },
+                recv(done_rx) -> done => {
+                    // Only the request still waited for: a stopped or
+                    // replaced one's answer goes nowhere.
+                    if let Ok((id, result)) = done
+                        && let Some(pending) = summary.take_if(|p| p.id == id)
+                    {
+                        self.summarized(&pending, result);
+                    }
                 },
                 recv(audio) -> chunk => {
                     let Some(s) = session.as_mut() else { continue };
@@ -426,16 +491,16 @@ impl Controller {
     }
 
     /// Models, then the mic. On failure: an error event, back to idle.
-    fn begin(&self, cfg: Box<Config>) -> Option<Session> {
+    fn begin(&self, input_device: String, stop_after_secs: u32) -> Option<Session> {
         self.emit(Event::State(State::Preparing));
-        match self.prepare(&cfg) {
+        match self.prepare(&input_device) {
             Ok(live) => {
                 self.emit(Event::Mic(live.capture.device_name.clone()));
                 self.emit(Event::Status("Listening".into()));
                 self.emit(Event::State(State::Listening));
                 Some(Session {
-                    stop_after_secs: cfg.silence_stop_secs.max(5),
-                    cfg,
+                    stop_after_secs: stop_after_secs.max(MIN_SILENCE_STOP_SECS),
+                    input_device,
                     live: Some(live),
                 })
             }
@@ -463,6 +528,8 @@ impl Controller {
             sink(Event::Status(msg.clone()));
             sink(Event::ModelProgress(msg));
         });
+        // Silero may be there now: the next recording looks again.
+        self.vad.borrow_mut().take();
         self.emit(Event::ModelsChanged);
         result
     }
@@ -487,6 +554,7 @@ impl Controller {
         let (tx, done) = bounded(1);
         let _ = self.stt.send(Job::Unload(tx));
         let _ = done.recv();
+        self.vad.borrow_mut().take();
         match models::delete() {
             Ok(()) => self.emit(Event::Status("Speech model deleted".into())),
             Err(e) => {
@@ -499,7 +567,7 @@ impl Controller {
         self.emit(Event::ModelsChanged);
     }
 
-    fn prepare(&self, cfg: &Config) -> Result<Live, Error> {
+    fn prepare(&self, input_device: &str) -> Result<Live, Error> {
         if !models::parakeet_ready() {
             self.fetch_models()?;
         }
@@ -509,13 +577,34 @@ impl Controller {
         rx.recv()
             .map_err(|_| Error::Stt("Transcription stopped working. Restart Ramble.".into()))?
             .map_err(Error::Stt)?;
-        open_mic(cfg)
+        self.open_mic(input_device)
+    }
+
+    /// Opens `input_device` with a fresh resampler and segmenter, and
+    /// the voice detector kept from the last recording, reset.
+    fn open_mic(&self, input_device: &str) -> Result<Live, Error> {
+        let capture = capture::start(input_device)?;
+        let resampler = To16k::new(capture.sample_rate)?;
+        let vad = match self.vad.borrow_mut().take() {
+            Some(mut vad) => {
+                vad.reset();
+                vad
+            }
+            None => smoothed(best_vad()),
+        };
+        Ok(Live {
+            capture,
+            resampler,
+            segmenter: Segmenter::new(vad),
+            last_level: Instant::now(),
+            last_quiet_report: 0,
+        })
     }
 
     /// Feeds audio; true when the silence timeout has run out.
     fn feed(&self, live: &mut Live, stop_after_secs: u32, samples: &[f32]) -> bool {
         let audio = live.resampler.push(samples);
-        for seg in live.segmenter.push(&audio) {
+        for seg in live.segmenter.push(audio) {
             let _ = self.stt.send(Job::Segment(seg));
         }
         if live.last_level.elapsed() >= Duration::from_millis(100) {
@@ -547,7 +636,7 @@ impl Controller {
         for chunk in rx.try_iter() {
             if let Chunk::Samples(s) = chunk {
                 let audio = resampler.push(&s);
-                for seg in segmenter.push(&audio) {
+                for seg in segmenter.push(audio) {
                     let _ = self.stt.send(Job::Segment(seg));
                 }
             }
@@ -559,6 +648,7 @@ impl Controller {
         if let Some(seg) = segmenter.finish() {
             let _ = self.stt.send(Job::Segment(seg));
         }
+        *self.vad.borrow_mut() = Some(segmenter.into_vad());
     }
 
     /// How many pieces the session has produced, once every segment
@@ -582,7 +672,7 @@ impl Controller {
 
     /// Opens the mic again; false when it would not open.
     fn resume(&self, s: &mut Session) -> bool {
-        match open_mic(&s.cfg) {
+        match self.open_mic(&s.input_device) {
             Ok(live) => {
                 self.emit(Event::Mic(live.capture.device_name.clone()));
                 self.emit(Event::Status("Listening".into()));
@@ -626,46 +716,67 @@ impl Controller {
         self.emit(Event::State(State::Idle));
     }
 
-    fn summarize(&self, cfg: &Config, transcript: &str) {
-        if transcript.trim().is_empty() {
-            self.emit(Event::Error(
-                "The transcript is empty. Record something first.".into(),
-            ));
-            return;
+    /// Starts `request` on a thread of its own; its answer comes back
+    /// on `done` with `id`. `None` when there is nothing to wait for.
+    fn summarize(
+        &self,
+        request: Result<llm::Request, Error>,
+        id: u64,
+        done: &Sender<Done>,
+    ) -> Option<Pending> {
+        self.emit(Event::State(State::Summarizing));
+        let request = match request {
+            Ok(request) => request,
+            Err(e) => {
+                self.emit(Event::Error(e.to_string()));
+                self.emit(Event::State(State::Idle));
+                return None;
+            }
+        };
+        self.emit(Event::Status(format!("Asking {}…", request.model)));
+        let done = done.clone();
+        let spawned = thread::Builder::new()
+            .name("ramble-summary".into())
+            .spawn(move || {
+                // Nobody may be waiting any more: the send just fails.
+                let _ = done.send((id, request.run()));
+            });
+        match spawned {
+            Ok(_) => Some(Pending {
+                id,
+                started: Instant::now(),
+            }),
+            Err(e) => {
+                log::error!("starting the request's thread: {e}");
+                self.emit(Event::Error(
+                    "Could not send the transcript. Restart Ramble and run it again.".into(),
+                ));
+                self.emit(Event::State(State::Idle));
+                None
+            }
         }
-        match llm::Request::from_config(cfg, transcript) {
-            Ok(req) => {
-                self.emit(Event::State(State::Summarizing));
-                self.emit(Event::Status(format!("Asking {}…", req.model)));
-                let started = Instant::now();
-                match req.run() {
-                    Ok(llm::Completion { text, usage }) => {
-                        // Status first: the UI adds "copied" to it when
-                        // the result goes to the clipboard. The model is
-                        // named under the result.
-                        self.emit(Event::Status(format!(
-                            "Done in {:.1} s",
-                            started.elapsed().as_secs_f32()
-                        )));
-                        self.emit(Event::Result { text, usage });
-                    }
-                    Err(e) => self.emit(Event::Error(e.to_string())),
-                }
+    }
+
+    /// The request's answer, for the UI. Status first: the UI adds
+    /// "copied" to it when the result goes to the clipboard. The model is
+    /// named under the result.
+    fn summarized(&self, pending: &Pending, result: Result<llm::Completion, Error>) {
+        match result {
+            Ok(llm::Completion {
+                text,
+                usage,
+                truncated,
+            }) => {
+                let secs = pending.started.elapsed().as_secs_f32();
+                self.emit(Event::Status(if truncated {
+                    format!("Done in {secs:.1} s · cut short at the model's length limit")
+                } else {
+                    format!("Done in {secs:.1} s")
+                }));
+                self.emit(Event::Result { text, usage });
             }
             Err(e) => self.emit(Event::Error(e.to_string())),
         }
+        self.emit(Event::State(State::Idle));
     }
-}
-
-/// Opens `cfg`'s microphone with a fresh resampler and segmenter.
-fn open_mic(cfg: &Config) -> Result<Live, Error> {
-    let capture = capture::start(&cfg.input_device)?;
-    let resampler = To16k::new(capture.sample_rate)?;
-    Ok(Live {
-        capture,
-        resampler,
-        segmenter: Segmenter::new(smoothed(best_vad())),
-        last_level: Instant::now(),
-        last_quiet_report: 0,
-    })
 }

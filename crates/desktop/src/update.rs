@@ -8,6 +8,12 @@
 //! new one is started with [`instance::RELAUNCH_ENV`] set, so it waits
 //! for this one to exit (see `instance`).
 //!
+//! The checksum proves the download is the file the release lists, not
+//! that the release is ours. Builds made with `RAMBLE_UPDATE_PUBLIC_KEY`
+//! set also require `SHA256SUMS.minisig`, a minisign signature of the
+//! sums by that key, so a hijacked release or account can't ship an
+//! update (see [`UPDATE_KEY`]).
+//!
 //! Per platform, from what the release workflow ships:
 //! - Windows: a zip with `ramble.exe` and `DirectML.dll` at its root.
 //!   The running exe is replaced with `self_replace`. The DLL is loaded,
@@ -25,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use minisign_verify::{PublicKey, Signature};
 use sha2::{Digest, Sha256};
 
 use crate::instance;
@@ -38,6 +45,19 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// The releases page, for when Ramble can't update itself.
 pub const RELEASES_PAGE: &str = "https://github.com/mpwsh/ramble/releases/latest";
 
+/// The minisign public key releases are signed with, compiled in from
+/// `RAMBLE_UPDATE_PUBLIC_KEY` (the key line of minisign's `.pub` file,
+/// or the whole file). The release workflow sets it when the repository
+/// has the key; local builds go without, and check the checksum alone.
+const UPDATE_KEY: Option<&str> = option_env!("RAMBLE_UPDATE_PUBLIC_KEY");
+
+/// The signature asset beside `SHA256SUMS`.
+const SIGNATURE_ASSET: &str = "SHA256SUMS.minisig";
+
+fn update_key() -> Option<&'static str> {
+    UPDATE_KEY.filter(|k| !k.trim().is_empty())
+}
+
 /// A release newer than this build, with this platform's archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
@@ -48,6 +68,8 @@ pub struct Release {
     name: String,
     /// `SHA256SUMS`'s download address.
     sums_url: String,
+    /// `SHA256SUMS.minisig`'s, when the release has one.
+    sig_url: Option<String>,
 }
 
 /// The archive this platform updates from, for `version`. `None` where
@@ -92,8 +114,9 @@ pub fn is_newer(remote: &str, local: &str) -> bool {
 }
 
 /// The release in GitHub's "latest release" answer, when it is newer
-/// than `current` and carries this platform's archive and the sums.
-fn pick(latest: &serde_json::Value, current: &str) -> Option<Release> {
+/// than `current` and carries this platform's archive and the sums, and
+/// the signature when `signed` builds require one.
+fn pick(latest: &serde_json::Value, current: &str, signed: bool) -> Option<Release> {
     let tag = latest["tag_name"].as_str()?;
     if !is_newer(tag, current) {
         return None;
@@ -108,16 +131,22 @@ fn pick(latest: &serde_json::Value, current: &str) -> Option<Release> {
             .and_then(|a| a["browser_download_url"].as_str())
             .map(str::to_owned)
     };
+    let sig_url = url_of(SIGNATURE_ASSET);
+    if signed && sig_url.is_none() {
+        log::warn!("release {tag} has no {SIGNATURE_ASSET}; not offering it");
+        return None;
+    }
     Some(Release {
         url: url_of(&name)?,
         sums_url: url_of("SHA256SUMS")?,
+        sig_url,
         version,
         name,
     })
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::config::Config::builder()
+    ramble_core::net::config()
         .timeout_global(Some(timeout))
         .user_agent(format!("Ramble/{CURRENT}"))
         .build()
@@ -146,7 +175,7 @@ pub fn check() -> Result<Option<Release>, String> {
         .read_to_string()
         .map_err(|e| e.to_string())?;
     let latest: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    Ok(pick(&latest, CURRENT))
+    Ok(pick(&latest, CURRENT, update_key().is_some()))
 }
 
 // ── Where things go ────────────────────────────────────────────────────
@@ -214,6 +243,20 @@ pub fn download(release: &Release, progress: &AtomicU32) -> Result<PathBuf, Stri
         .body_mut()
         .read_to_string()
         .map_err(|e| format!("the checksums would not download: {e}"))?;
+    if let Some(key) = update_key() {
+        let sig_url = release
+            .sig_url
+            .as_deref()
+            .ok_or("the release is not signed")?;
+        let sig = agent
+            .get(sig_url)
+            .call()
+            .map_err(|e| format!("the signature would not download: {e}"))?
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("the signature would not download: {e}"))?;
+        verify_sums(key, &sums, &sig)?;
+    }
     let expected = sum_for(&sums, &release.name)
         .ok_or_else(|| format!("the release lists no checksum for {}", release.name))?;
 
@@ -257,6 +300,23 @@ pub fn download(release: &Release, progress: &AtomicU32) -> Result<PathBuf, Stri
     Ok(dest)
 }
 
+/// Checks that `sig` is `key`'s minisign signature of `sums`. Only
+/// prehashed signatures (minisign's default since 0.8) are accepted.
+fn verify_sums(key: &str, sums: &str, sig: &str) -> Result<(), String> {
+    // The key alone, or the whole `.pub` file with its comment line.
+    let key_line = key
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))
+        .unwrap_or_default();
+    let key = PublicKey::from_base64(key_line)
+        .map_err(|e| format!("this build's update key is unreadable: {e}"))?;
+    let sig = Signature::decode(sig)
+        .map_err(|e| format!("the release's signature is unreadable: {e}"))?;
+    key.verify(sums.as_bytes(), &sig, false)
+        .map_err(|e| format!("the release's signature doesn't match Ramble's key: {e}"))
+}
+
 /// The SHA-256 `SHA256SUMS` gives for `name` (`sha256sum`'s format:
 /// the hash, a space, a space or `*`, the name).
 fn sum_for(sums: &str, name: &str) -> Option<String> {
@@ -269,7 +329,9 @@ fn sum_for(sums: &str, name: &str) -> Option<String> {
 // ── Install ────────────────────────────────────────────────────────────
 
 /// Puts the downloaded archive in place of the running app, and returns
-/// the executable to start. On failure the installed app is as it was.
+/// the executable to start. On failure the installed app is left as it
+/// was (the bundle and the DLL are put back; `self_replace` changes
+/// nothing when it fails).
 pub fn install(archive: &Path) -> Result<PathBuf, String> {
     let exe = current_exe()?;
     let work = work_dir(&exe);
@@ -325,19 +387,26 @@ fn install_binary(archive: &Path, exe: &Path, unpacked: &Path) -> Result<PathBuf
 
     let dir = exe.parent().ok_or("Ramble's folder is unknown")?;
     let dll = unpacked.join("DirectML.dll");
-    if dll.is_file() {
-        replace_dll(&dll, &dir.join("DirectML.dll"))?;
+    let installed_dll = dir.join("DirectML.dll");
+    let dll_swapped = dll.is_file() && replace_dll(&dll, &installed_dll)?;
+    if let Err(e) = self_replace::self_replace(&new_exe) {
+        if dll_swapped {
+            // The old exe stays, so the DLL it was built with goes back.
+            let _ = fs::remove_file(&installed_dll);
+            let _ = fs::rename(installed_dll.with_extension("dll.old"), &installed_dll);
+        }
+        return Err(format!("can't replace {exe_name}: {e}"));
     }
-    self_replace::self_replace(&new_exe).map_err(|e| format!("can't replace {exe_name}: {e}"))?;
     Ok(exe.to_path_buf())
 }
 
-/// Puts `fresh` at `installed` when they differ. The installed one is
-/// loaded, so it is renamed aside (Windows allows that) rather than
-/// overwritten, and removed at the next start ([`clean_up`]).
-fn replace_dll(fresh: &Path, installed: &Path) -> Result<(), String> {
+/// Puts `fresh` at `installed` when they differ, and says whether it
+/// did. The installed one is loaded, so it is renamed aside (Windows
+/// allows that) rather than overwritten, and removed at the next start
+/// ([`clean_up`]).
+fn replace_dll(fresh: &Path, installed: &Path) -> Result<bool, String> {
     if fs::read(fresh).ok() == fs::read(installed).ok() {
-        return Ok(());
+        return Ok(false);
     }
     let aside = installed.with_extension("dll.old");
     let _ = fs::remove_file(&aside);
@@ -348,7 +417,7 @@ fn replace_dll(fresh: &Path, installed: &Path) -> Result<(), String> {
         let _ = fs::rename(&aside, installed);
         return Err(format!("can't replace DirectML.dll: {e}"));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Unpacks the zip's entries that `keep` accepts into `dest`, keeping
@@ -432,7 +501,10 @@ fn set_mode(path: &Path, mode: Option<u32>) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-#[expect(clippy::unnecessary_wraps)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the Unix version can fail; pedantic lint, not on by default"
+)]
 fn set_mode(_path: &Path, _mode: Option<u32>) -> Result<(), String> {
     Ok(())
 }
@@ -448,14 +520,19 @@ fn make_executable(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-#[expect(clippy::unnecessary_wraps)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the Unix version can fail; pedantic lint, not on by default"
+)]
 fn make_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Starts `exe` and exits. The new copy waits for this one to be gone
-/// before claiming the instance (`instance::RELAUNCH_ENV`); without
-/// that, it would find this one still answering and quit.
+/// Starts `exe`; the caller then quits its event loop, so this copy
+/// shuts down the normal way (the engine stops, the mic closes, logs
+/// flush). The new copy waits for this one to be gone before claiming
+/// the instance (`instance::RELAUNCH_ENV`); without that, it would find
+/// this one still answering and quit.
 pub fn relaunch(exe: &Path) -> Result<(), String> {
     log::info!("updated; starting {}", exe.display());
     std::process::Command::new(exe)
@@ -463,7 +540,7 @@ pub fn relaunch(exe: &Path) -> Result<(), String> {
         .env(instance::RELAUNCH_ENV, "1")
         .spawn()
         .map_err(|e| format!("the new version would not start: {e}"))?;
-    std::process::exit(0);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -494,17 +571,68 @@ mod tests {
                 { "name": "SHA256SUMS", "browser_download_url": "https://x/sums" },
             ]
         });
-        let r = pick(&latest, "0.2.2").unwrap();
+        let r = pick(&latest, "0.2.2", false).unwrap();
         assert_eq!(
             (r.version.as_str(), r.url.as_str()),
             ("9.0.0", "https://x/mine")
         );
         assert_eq!(r.sums_url, "https://x/sums");
         // Not newer, or no sums: nothing.
-        assert_eq!(pick(&latest, "9.0.0"), None);
+        assert_eq!(pick(&latest, "9.0.0", false), None);
         let mut no_sums = latest.clone();
         no_sums["assets"].as_array_mut().unwrap().pop();
-        assert_eq!(pick(&no_sums, "0.2.2"), None);
+        assert_eq!(pick(&no_sums, "0.2.2", false), None);
+    }
+
+    #[test]
+    fn a_signed_build_is_not_offered_an_unsigned_release() {
+        let Some(name) = asset_name("9.0.0") else {
+            return;
+        };
+        let mut latest = serde_json::json!({
+            "tag_name": "v9.0.0",
+            "assets": [
+                { "name": name, "browser_download_url": "https://x/mine" },
+                { "name": "SHA256SUMS", "browser_download_url": "https://x/sums" },
+            ]
+        });
+        assert_eq!(pick(&latest, "0.2.2", true), None);
+        latest["assets"].as_array_mut().unwrap().push(
+            serde_json::json!({ "name": SIGNATURE_ASSET, "browser_download_url": "https://x/sig" }),
+        );
+        let r = pick(&latest, "0.2.2", true).expect("a signed release is offered");
+        assert_eq!(r.sig_url.as_deref(), Some("https://x/sig"));
+    }
+
+    // minisign's own test vector (minisign-verify's docs): `key` signed
+    // the four bytes "test", prehashed.
+    const TEST_KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    const TEST_SIG: &str = "untrusted comment: signature from minisign secret key
+RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=
+trusted comment: timestamp:1633700835\tfile:test\tprehashed
+wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==";
+
+    #[test]
+    fn a_signature_by_the_key_passes() {
+        assert_eq!(verify_sums(TEST_KEY, "test", TEST_SIG), Ok(()));
+    }
+
+    #[test]
+    fn the_key_may_come_as_the_whole_pub_file() {
+        let file = format!("untrusted comment: minisign public key E7620F1842B4E81F\n{TEST_KEY}\n");
+        assert_eq!(verify_sums(&file, "test", TEST_SIG), Ok(()));
+    }
+
+    #[test]
+    fn changed_sums_fail_the_signature() {
+        assert!(verify_sums(TEST_KEY, "Test", TEST_SIG).is_err());
+    }
+
+    #[test]
+    fn another_key_fails_the_signature() {
+        // A valid key with another id.
+        let other = "RWTAPRW2qy9FjsBiMFZmd3qYnHxs0emlyF2ROy3lmYNpH0K69YEYALLy";
+        assert!(verify_sums(other, "test", TEST_SIG).is_err());
     }
 
     #[test]

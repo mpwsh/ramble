@@ -19,7 +19,10 @@ pub enum Frame {
     /// The system, all of it.
     System,
     /// The system's buttons on the left, the app's strip under them.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only macOS overlays the title bar")
+    )]
     MacOverlay,
     /// The app: title, buttons, edges.
     Own,
@@ -118,20 +121,20 @@ pub fn close(window: &slint::Window) {
 }
 
 /// Hands a press on one of the app's window edges to the system's
-/// resize: `edge` is "n", "ne", "e", "se", "s", "sw", "w" or "nw".
-pub fn resize(window: &slint::Window, edge: &str) {
+/// resize.
+pub fn resize(window: &slint::Window, edge: crate::ResizeEdge) {
+    use crate::ResizeEdge as E;
     use slint::winit_030::WinitWindowAccessor;
     use slint::winit_030::winit::window::ResizeDirection as D;
     let direction = match edge {
-        "n" => D::North,
-        "ne" => D::NorthEast,
-        "e" => D::East,
-        "se" => D::SouthEast,
-        "s" => D::South,
-        "sw" => D::SouthWest,
-        "w" => D::West,
-        "nw" => D::NorthWest,
-        _ => return,
+        E::North => D::North,
+        E::NorthEast => D::NorthEast,
+        E::East => D::East,
+        E::SouthEast => D::SouthEast,
+        E::South => D::South,
+        E::SouthWest => D::SouthWest,
+        E::West => D::West,
+        E::NorthWest => D::NorthWest,
     };
     window.with_winit_window(|w| {
         if let Err(e) = w.drag_resize_window(direction) {

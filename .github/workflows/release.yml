@@ -10,6 +10,7 @@
 #   ramble-v<version>-linux-amd64.tar.gz    ramble, .desktop entry, icon
 #   ramble-v<version>-linux-arm64.tar.gz
 #   SHA256SUMS
+#   SHA256SUMS.minisig                      when the repository signs (below)
 #
 # The tag must be the workspace version: v0.2.0 for version = "0.2.0".
 #
@@ -23,6 +24,15 @@
 # MACOS_DEVELOPER_ID_PASSWORD sign it with a Developer ID; with
 # ASC_API_KEY_P8_BASE64, ASC_API_KEY_ID and ASC_API_ISSUER_ID as well it
 # is notarized.
+#
+# Update signing is optional too. The repository variable
+# RAMBLE_UPDATE_PUBLIC_KEY (minisign's public key) is built into the app,
+# which then installs only updates whose SHA256SUMS is signed by it; the
+# secret MINISIGN_SECRET_KEY (the key file's text) and, if the key has a
+# password, MINISIGN_PASSWORD sign each release. Set all of them or
+# none: a build with the key refuses releases without the signature.
+#
+# Actions are pinned by commit, with the version in a comment.
 name: Release
 on:
   push:
@@ -45,7 +55,7 @@ jobs:
     outputs:
       version: ${{ steps.read.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: read
         name: The tag is the workspace version
         env:
@@ -58,25 +68,10 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-  # Format, lints and tests on the tagged commit. Nothing is published
-  # unless they pass.
+  # Format, lints and tests on the tagged commit (ci.yml). Nothing is
+  # published unless they pass.
   check:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libfontconfig1-dev libfreetype6-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: check
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+    uses: ./.github/workflows/ci.yml
 
   build:
     needs: version
@@ -129,13 +124,13 @@ jobs:
             libasound2-dev libfontconfig1-dev libfreetype6-dev \
             clang python3 ninja-build
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
@@ -153,6 +148,9 @@ jobs:
           done
 
       - name: Build
+        env:
+          # Empty when the repository doesn't sign updates (see the top).
+          RAMBLE_UPDATE_PUBLIC_KEY: ${{ vars.RAMBLE_UPDATE_PUBLIC_KEY }}
         run: cargo build --locked --profile dist -p ramble --target ${{ matrix.target }} ${{ matrix.cargo_flags }}
 
       - name: Show what the binary links (Linux, macOS)
@@ -206,7 +204,7 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/dist/ramble" "dist/ramble-${{ matrix.name }}"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.name }}
           path: |
@@ -222,8 +220,8 @@ jobs:
     env:
       DEVID_P12_B64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: bins
           pattern: macos-*
@@ -280,7 +278,7 @@ jobs:
           bash packaging/macos/package.sh "${{ needs.version.outputs.version }}" \
             bins/ramble-macos-arm64 out
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-dmg
           path: |
@@ -300,7 +298,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           merge-multiple: true
@@ -310,8 +308,35 @@ jobs:
           rm -f ramble-macos-*
           sha256sum -- *.zip *.tar.gz *.dmg > SHA256SUMS
           cat SHA256SUMS
+      - name: Sign the checksums
+        env:
+          PUBLIC_KEY: ${{ vars.RAMBLE_UPDATE_PUBLIC_KEY }}
+          SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PUBLIC_KEY" ] && [ -z "$SECRET_KEY" ]; then
+            echo "::notice::update signing is not set up: SHA256SUMS is not signed"
+            exit 0
+          fi
+          if [ -z "$PUBLIC_KEY" ] || [ -z "$SECRET_KEY" ]; then
+            echo "::error::set both RAMBLE_UPDATE_PUBLIC_KEY (variable) and MINISIGN_SECRET_KEY (secret), or neither"
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          KEY="$RUNNER_TEMP/minisign.key"
+          (umask 077 && printf '%s\n' "$SECRET_KEY" > "$KEY")
+          # minisign reads the password from stdin when it isn't a
+          # terminal; a key made with -W has none and asks for nothing.
+          printf '%s\n' "$PASSWORD" | minisign -S -s "$KEY" -m artifacts/SHA256SUMS \
+            -t "Ramble ${{ needs.version.outputs.version }}"
+          rm -f "$KEY"
+          # The key the apps were built with must accept it.
+          PUB_LINE="$(printf '%s\n' "$PUBLIC_KEY" | grep -v '^untrusted comment:' | grep . | tail -n 1)"
+          minisign -V -P "$PUB_LINE" -m artifacts/SHA256SUMS
       # Attaches to the tag's release, creating it if there is none yet.
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.ref_name }}
           name: Ramble ${{ needs.version.outputs.version }}
@@ -321,3 +346,4 @@ jobs:
             artifacts/*.tar.gz
             artifacts/*.dmg
             artifacts/SHA256SUMS
+            artifacts/SHA256SUMS.minisig

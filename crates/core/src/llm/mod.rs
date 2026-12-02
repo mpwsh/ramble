@@ -1,6 +1,7 @@
 //! Turning a transcript into the result: the prompt, and one blocking
 //! client per API (Anthropic Messages, Gemini generateContent, and
-//! OpenAI-style Chat Completions for OpenAI and DeepSeek).
+//! OpenAI-style Chat Completions for OpenAI, DeepSeek and servers on
+//! this computer: Ollama, LM Studio, llama.cpp).
 
 mod anthropic;
 mod google;

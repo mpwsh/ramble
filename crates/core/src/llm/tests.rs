@@ -120,7 +120,7 @@ fn gemini_error_reports_the_apis_own_message() {
     let err = google::complete_at(&base, &request(Provider::Google, "g")).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Gemini: API key not valid. Check the API key and the model in Settings."
+        "Gemini: API key not valid. Check the API key in Settings."
     );
     seen.join().unwrap();
 }
@@ -312,4 +312,86 @@ fn local_needs_no_key_to_build_a_request() {
     let req = Request::from_config(&cfg, "hola").unwrap();
     assert_eq!(req.base_url, "http://localhost:11434/v1");
     assert_eq!(req.model, "qwen3.5:4b");
+}
+
+#[test]
+fn a_result_cut_at_the_limit_says_so() {
+    let (base, seen) = mock::serve_once(
+        200,
+        r#"{"content":[{"type":"text","text":"Primero, "}],"stop_reason":"max_tokens"}"#,
+    );
+    let out = anthropic::complete_at(&base, &request(Provider::Anthropic, "m")).unwrap();
+    assert!(out.truncated, "stop_reason max_tokens is a cut result");
+    seen.join().unwrap();
+
+    let (base, seen) = mock::serve_once(
+        200,
+        r#"{"choices":[{"message":{"content":"Primero, "},"finish_reason":"length"}]}"#,
+    );
+    let req = request(Provider::OpenAi, "m");
+    let out = openai::complete_at(openai::service(Provider::OpenAi), &base, &req).unwrap();
+    assert!(out.truncated, "finish_reason length is a cut result");
+    seen.join().unwrap();
+
+    let (base, seen) = mock::serve_once(
+        200,
+        r#"{"candidates":[{"content":{"parts":[{"text":"Primero, "}]},"finishReason":"MAX_TOKENS"}]}"#,
+    );
+    let out = google::complete_at(&base, &request(Provider::Google, "g")).unwrap();
+    assert!(out.truncated, "finishReason MAX_TOKENS is a cut result");
+    seen.join().unwrap();
+}
+
+#[test]
+fn a_finished_result_is_not_cut() {
+    let (base, seen) = mock::serve_once(
+        200,
+        r#"{"choices":[{"message":{"content":"Listo."},"finish_reason":"stop"}]}"#,
+    );
+    let req = request(Provider::OpenAi, "m");
+    let out = openai::complete_at(openai::service(Provider::OpenAi), &base, &req).unwrap();
+    assert!(!out.truncated);
+    seen.join().unwrap();
+}
+
+#[test]
+fn a_400_about_something_else_says_only_what_the_api_said() {
+    let (base, seen) = mock::serve_once(
+        400,
+        r#"{"error":{"message":"This request is too long. Shorten it.","param":"messages"}}"#,
+    );
+    let req = request(Provider::OpenAi, "m");
+    let err = openai::complete_at(openai::service(Provider::OpenAi), &base, &req).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "OpenAI: This request is too long. Shorten it."
+    );
+    seen.join().unwrap();
+}
+
+#[test]
+fn errors_fixed_in_settings_drop_in_settings_on_that_page() {
+    let (base, seen) = mock::serve_once(401, r#"{"error":{"message":"bad key"}}"#);
+    let err = anthropic::list_models_at(&base, "k").unwrap_err();
+    let crate::Error::Llm(llm) = err else {
+        panic!("expected an LLM error, got {err:?}");
+    };
+    assert_eq!(
+        llm.to_string(),
+        "Anthropic rejected the API key. Check it in Settings."
+    );
+    assert_eq!(
+        llm.on_settings_page(),
+        "Anthropic rejected the API key. Check it."
+    );
+    seen.join().unwrap();
+}
+
+#[test]
+fn an_empty_transcript_is_not_sent() {
+    let err = Request::from_config(&Config::default(), "  ").unwrap_err();
+    assert!(
+        err.to_string().starts_with("The transcript is empty"),
+        "error was: {err}"
+    );
 }

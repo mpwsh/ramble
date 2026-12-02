@@ -10,8 +10,9 @@
 # Usage: packaging/macos/package.sh VERSION BINARY [BINARY2] OUT_DIR
 #
 # One binary (yours from `cargo build --release`) makes an app for that
-# Mac; two (arm64 and x86_64) are joined into one universal app, which is
-# what releases ship. Locally, to get something you can double-click:
+# Mac; two (arm64 and x86_64) are joined into one universal app. Releases
+# pass one, the Apple silicon build: there is no Intel build (see
+# release.yml). Locally, to get something you can double-click:
 #
 #   cargo build --release
 #   NO_DMG=1 packaging/macos/package.sh dev target/release/ramble target/mac

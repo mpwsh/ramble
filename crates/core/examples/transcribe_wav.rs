@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 10 ms pieces, as a sound card delivers them.
     for piece in mono.chunks((spec.sample_rate / 100) as usize) {
         let audio = resampler.push(piece);
-        segments.extend(segmenter.push(&audio));
+        segments.extend(segmenter.push(audio));
     }
     let tail = resampler.flush();
     segments.extend(segmenter.push(&tail));

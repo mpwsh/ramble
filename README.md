@@ -41,8 +41,9 @@ session.
 **Updates**: each time Ramble opens, it asks GitHub for the latest
 release, once. When there's a newer one, a bar at the top offers it:
 *Update and restart* downloads it, checks it against the release's
-`SHA256SUMS`, puts it in place of the running app and starts it again
-(not during a recording). *Not now* hides the bar until the next start.
+`SHA256SUMS` (and, in builds that carry the release key, the signature
+on it), puts it in place of the running app and starts it again once
+nothing is being recorded or written. *Not now* hides the bar until the next start.
 Ramble updates itself where it is, so its folder must be writable: put
 it in your home folder rather than `Program Files`. If an update fails,
 the bar links to the download page. Set `RAMBLE_NO_UPDATE_CHECK=1` to
@@ -55,7 +56,7 @@ or not, brings up the running one instead of starting another.
 
 Open Settings with the cogwheel.
 
-**Summary model** (Settings → Models → Summary): pick a provider, paste
+**Result model** (Settings → Models → Result): pick a provider, paste
 its API key and save. *Get a key at …* under the key field opens the
 page that makes one, and *Fetch list* shows the models the key can use.
 A key can also come from the environment: `ANTHROPIC_API_KEY`,
@@ -72,8 +73,9 @@ A key can also come from the environment: `ANTHROPIC_API_KEY`,
 **Speech model** (Settings → Models → Speech): it loads in the
 background when Ramble starts. If it is missing, your first recording
 downloads it (about 670 MB from Hugging Face, plus the 1.8 MB Silero
-VAD); *Download now* does that ahead of time, and *Delete* frees the
-space again. It is kept in `%LOCALAPPDATA%\ramble\models`,
+VAD); *Download now* does that ahead of time, and *Delete model* frees the
+space again. A download that breaks off carries on where it stopped,
+and each file is checked against its known SHA-256 before use. It is kept in `%LOCALAPPDATA%\ramble\models`,
 `~/Library/Application Support/ramble/models` or
 `~/.local/share/ramble/models`; set `RAMBLE_MODELS_DIR` to keep it
 elsewhere.
@@ -86,7 +88,7 @@ elsewhere.
 ollama pull qwen3.5:4b
 ```
 
-In Settings → Models → Summary, choose *On this computer (Ollama, LM
+In Settings → Models → Result, choose *On this computer (Ollama, LM
 Studio)*. The server address starts as Ollama's,
 `http://localhost:11434/v1`; LM Studio's is `http://localhost:1234/v1`,
 and llama.cpp's `llama-server` works too. *Fetch list* shows the models
@@ -105,9 +107,10 @@ translation and at keeping your terms exactly as you said them.
 - **Record, pause, resume**: the big round button or the tray menu. Text
   appears as you talk; each stretch of speech is transcribed when you
   pause.
-- **Shortcut**: Ctrl + T by default. To change it, click the shortcut
-  field in Settings and press a key or a combination (F-keys work on
-  their own). *Toggle start / pause* (the default) works like the big
+- **Shortcut**: Ctrl + Alt + Space by default (Control + T on macOS,
+  where Ctrl means the Control key, not Command). To change it, click the shortcut
+  field in Settings and press a key or a combination: any of Ctrl,
+  Alt (Option), Shift and Cmd (Win) with a key, or an F-key on its own. *Toggle start / pause* (the default) works like the big
   button. *Toggle start / stop* starts on one press and stops on the
   next, which sends the transcript when sending is automatic. *Hold to
   record* records while the shortcut is held and stops
@@ -117,7 +120,8 @@ translation and at keeping your terms exactly as you said them.
   then yours to edit: delete the noise, fix a word, and resume. New
   words go at the end.
 - **Stop** (the square button, beside it) ends the recording. It's
-  always there, and usable during a recording.
+  always there, and usable during a recording. While a result is being
+  written, it stops that instead.
 - Beside them: what's happening, and the mic on the right (a red dot
   while it records, *Mic off* while paused). Under that, the time
   recorded and when silence will stop it; before a recording, the
@@ -151,8 +155,10 @@ translation and at keeping your terms exactly as you said them.
   **Theme** (General) is Light, Dark or *Same as the system*.
 - Closing the window hides Ramble in the tray. Quit is in the tray menu.
 
-Settings are kept in `config.toml` in your config folder; Settings shows
-the path after you save. API keys are stored there in plain text,
+Settings are kept in `config.toml` in your config folder; the log
+(`ramble.log` in your local data folder) names the path when you save.
+A file Ramble can't read is kept aside as `config.toml.bad` and Ramble
+starts with the defaults, saying so. API keys are stored there in plain text,
 readable only by your account.
 
 ## Prompts and vocabulary
@@ -213,7 +219,7 @@ as Skia has no prebuilt library for it.
 Push a tag that matches the workspace version (`v0.2.0` for
 `version = "0.2.0"`), or create a release with that new tag.
 `.github/workflows/release.yml` then checks formatting, lints and
-tests, builds Windows and Linux for x64 and ARM64 and the macOS app for
+tests (`ci.yml`, which also runs on every push), builds Windows and Linux for x64 and ARM64 and the macOS app for
 Apple silicon, and attaches every download with `SHA256SUMS` to the
 release. The newest release (not a pre-release or a draft) is what
 running copies update to; `ramble-v…-macos.zip` is there for them, as
@@ -224,6 +230,14 @@ GitHub serves a private one's downloads only with a token.
   Microsoft doesn't publish for Intel Macs, and its source repository
   has been offline since 2026-11-18, so it can't be built either. On an
   Intel Mac, `cargo build` fails for the same reason.
+- **Update signing** (optional). With the repository variable
+  `RAMBLE_UPDATE_PUBLIC_KEY` set, the builds carry that minisign key and
+  install only updates whose `SHA256SUMS` it signed; the secret
+  `MINISIGN_SECRET_KEY` (and `MINISIGN_PASSWORD`, if the key has one)
+  lets the workflow sign each release. Set all of them or none. Make
+  the key pair yourself, on your own machine:
+  `minisign -G -p ramble.pub -s ramble.key` (add `-W` for a key without
+  a password). Keep `ramble.key` out of the repository.
 - **Signing.** The Mac app is signed ad hoc unless the repository has
   the Developer ID secrets named in the workflow. With the App Store
   Connect key as well, it is notarized and opens without the warning.

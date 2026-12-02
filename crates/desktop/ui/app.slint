@@ -5,8 +5,8 @@
 // settings fields) is `in-out` so main.rs can read it back.
 
 import {
-    CheckBox, ComboBox, HorizontalBox, LineEdit, ScrollView,
-    SpinBox, StandardListView, TextEdit, VerticalBox, Palette,
+    CheckBox, ComboBox, LineEdit, ScrollView,
+    SpinBox, StandardListView, TextEdit, Palette,
 } from "std-widgets.slint";
 import { Icon, IconSet, IconDisplay } from "@lucide";
 
@@ -20,6 +20,9 @@ import "../assets/fonts/IBMPlexMono-Regular.ttf";
 import "../assets/fonts/IBMPlexMono-Medium.ttf";
 
 export enum Phase { idle, preparing, listening, paused, finishing, summarizing }
+
+// A window edge or corner, for the system's resize (titlebar.rs).
+export enum ResizeEdge { north, south, east, west, north-west, north-east, south-west, south-east }
 
 // The few colors the app sets itself; everything else comes from the
 // widget style's Palette. Each pair is measured against the style's
@@ -41,7 +44,9 @@ global Theme {
     out property <color> busy: dark ? #4a4f5a : #9aa0a6;
     // Error text: 5.4:1 light, 6.1:1 dark.
     out property <color> error: dark ? #ff6b6b : #c62828;
-    out property <color> level: #2ecc71;
+    // The mic level's fill on its track: 3.7:1 light (on #f0f0f0), 6.6:1
+    // dark. A mark that tells you the mic hears you needs 3:1.
+    out property <color> level: dark ? #2ecc71 : #1e8e4e;
 }
 
 // Spacing steps, on a 4px grid. Inside a group is smaller than between
@@ -55,9 +60,11 @@ global Space {
     out property <length> page-top: 12px;
     out property <length> page-bottom: 14px;
     out property <length> label-column: 96px;
-    // Past this, lines of text get too long to read: the page stops
-    // growing and centers.
+    // Past this, the settings page stops growing and centers.
     out property <length> page-max: 760px;
+    // The record page stops sooner: about 80 characters a line in the
+    // result, past which lines get too long to read.
+    out property <length> reading-max: 580px;
 }
 
 // Type sizes by use.
@@ -101,6 +108,52 @@ component SubHeading inherits Text {
     font-size: Type.meta;
     font-weight: 500;
     accessible-role: text;
+}
+
+// What every hand-drawn button shares: a click area inside a focus scope
+// (a FocusScope above it would take the click for focus, and the button
+// would never fire), Space and Return, the screen reader's default
+// action, and the focus ring in the style's accent. Inheritors draw the
+// rest from `pressed` and `hovered`, and may set the ring's place.
+component Pressable inherits Rectangle {
+    in property <bool> enabled: true;
+    /// How far outside the control the ring sits (0: on its edge).
+    in property <length> ring-outset: 0px;
+    in property <length> ring-radius: self.border-radius + self.ring-outset;
+    callback clicked();
+    out property <bool> pressed: touch.pressed;
+    out property <bool> hovered: touch.has-hover;
+
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled { root.clicked(); }
+    }
+
+    Rectangle {
+        x: -root.ring-outset;
+        y: -root.ring-outset;
+        width: parent.width + 2 * root.ring-outset;
+        height: parent.height + 2 * root.ring-outset;
+        border-radius: root.ring-radius;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Palette.accent-background;
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        touch := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { root.clicked(); }
+        }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
 }
 
 // A link under a settings field, starting where the field starts.
@@ -164,19 +217,15 @@ component LinkNote inherits HorizontalLayout {
 }
 
 // A link in running text: opens a page, or goes somewhere in the app.
-component TextLink inherits Rectangle {
+component TextLink inherits Pressable {
     in property <string> text;
-    callback clicked();
+    /// For screen readers, when the words alone don't say enough out of
+    /// context ("Edit" → "Edit prompt").
+    in property <string> label: root.text;
     width: link-text.preferred-width + 4px;
     height: link-text.preferred-height + 4px;
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-action-default => { root.clicked(); }
-    Rectangle {
-        border-radius: 4px;
-        border-width: focus.has-focus ? 2px : 0px;
-        border-color: Palette.accent-background;
-    }
+    ring-radius: 4px;
+    accessible-label: root.label;
     link-text := Text {
         x: 2px;
         text: root.text;
@@ -185,40 +234,25 @@ component TextLink inherits Rectangle {
         font-size: Type.meta;
         vertical-alignment: center;
     }
-    focus := FocusScope {
-        TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.clicked(); }
-        }
-        key-pressed(event) => {
-            if event.text == " " || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            reject
-        }
-    }
 }
 
 // One of the settings page's tabs, in the column on the left.
-component SettingsTab inherits Rectangle {
+component SettingsTab inherits Pressable {
     in property <string> text;
     in property <bool> selected;
     /// In a row across the top (narrow windows): the mark goes under the
     /// text instead of beside it, and the text is centered.
     in property <bool> across;
-    callback clicked();
 
     height: 32px;
     border-radius: 6px;
     background: root.selected ? Palette.alternate-background
-        : touch.has-hover ? Palette.alternate-background.transparentize(0.5) : transparent;
+        : root.hovered ? Palette.alternate-background.transparentize(0.5) : transparent;
     animate background { duration: 150ms; easing: ease-out; }
     accessible-role: tab;
     accessible-label: root.text;
     accessible-item-selectable: true;
     accessible-item-selected: root.selected;
-    accessible-action-default => { root.clicked(); }
 
     // The picked tab: a bar of the accent at its leading edge, or under
     // it in a row.
@@ -249,24 +283,6 @@ component SettingsTab inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
     }
-    Rectangle {
-        border-radius: parent.border-radius;
-        border-width: focus.has-focus ? 2px : 0px;
-        border-color: Palette.accent-background;
-    }
-    focus := FocusScope {
-        touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.clicked(); }
-        }
-        key-pressed(event) => {
-            if event.text == " " || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            reject
-        }
-    }
 }
 
 // A label above a field.
@@ -279,50 +295,28 @@ component Label inherits Text {
 
 // A small round button with an icon: settings, back. Keyboard and
 // screen readers reach it like any button.
-component IconButton inherits Rectangle {
+component IconButton inherits Pressable {
     in property <Icon> icon;
     in property <string> label;
     /// Sits on a surface of its own, for use over text.
     in property <bool> raised;
-    callback clicked();
 
     width: 32px;
     height: 32px;
     border-radius: 8px;
-    background: touch.pressed ? Palette.alternate-background.darker(0.1)
-        : touch.has-hover ? Palette.alternate-background
+    background: root.pressed ? Palette.alternate-background.darker(0.1)
+        : root.hovered ? Palette.alternate-background
         : root.raised ? Palette.background : transparent;
     border-width: root.raised ? 1px : 0px;
     border-color: Palette.border;
     animate background { duration: 150ms; easing: ease-out; }
-    accessible-role: button;
     accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
 
-    Rectangle {
-        border-radius: parent.border-radius;
-        border-width: focus.has-focus ? 2px : 0px;
-        border-color: Palette.accent-background;
-    }
     IconDisplay {
         icon: root.icon;
         size: 18px;
         stroke: Palette.foreground;
         stroke-width: 1.5;
-    }
-    // The click area inside the focus scope, never under it.
-    focus := FocusScope {
-        touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.clicked(); }
-        }
-        key-pressed(event) => {
-            if event.text == " " || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            reject
-        }
     }
 }
 
@@ -330,11 +324,9 @@ component IconButton inherits Rectangle {
 // (it sets none, and nothing laid over it can without taking its hover
 // and press). Drawn as that Button is: 32px, 4px corners, the accent for
 // the primary one. Same properties, so it replaces it in place.
-component AppButton inherits Rectangle {
+component AppButton inherits Pressable {
     in property <string> text;
     in property <bool> primary;
-    in property <bool> enabled: true;
-    callback clicked();
 
     height: 32px;
     preferred-width: label.preferred-width + 24px;
@@ -343,30 +335,17 @@ component AppButton inherits Rectangle {
     vertical-stretch: 0;
     border-radius: 4px;
     background: !root.enabled ? (root.primary ? Palette.foreground.transparentize(0.88) : Palette.control-background)
-        : root.primary ? (touch.pressed ? Palette.accent-background.transparentize(0.2)
-            : touch.has-hover ? Palette.accent-background.transparentize(0.1) : Palette.accent-background)
-        : touch.pressed ? Palette.alternate-background.darker(0.1)
-        : touch.has-hover ? Palette.alternate-background : Palette.control-background;
+        : root.primary ? (root.pressed ? Palette.accent-background.transparentize(0.2)
+            : root.hovered ? Palette.accent-background.transparentize(0.1) : Palette.accent-background)
+        : root.pressed ? Palette.alternate-background.darker(0.1)
+        : root.hovered ? Palette.alternate-background : Palette.control-background;
     border-width: root.primary && root.enabled ? 0px : 1px;
     border-color: Palette.border;
     animate background { duration: 150ms; easing: ease-out; }
-    accessible-role: button;
     accessible-label: root.text;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled { root.clicked(); }
-    }
+    // Keyboard focus: a ring just outside.
+    ring-outset: 3px;
 
-    // Keyboard focus: a ring just outside, in the accent.
-    Rectangle {
-        x: -3px;
-        y: -3px;
-        width: parent.width + 6px;
-        height: parent.height + 6px;
-        border-radius: 7px;
-        border-width: focus.has-focus ? 2px : 0px;
-        border-color: Palette.accent-background;
-    }
     label := Text {
         text: root.text;
         color: root.primary && root.enabled ? Palette.accent-foreground : Palette.foreground;
@@ -375,21 +354,6 @@ component AppButton inherits Rectangle {
         font-weight: 600;
         vertical-alignment: center;
         horizontal-alignment: center;
-    }
-    focus := FocusScope {
-        enabled: root.enabled;
-        touch := TouchArea {
-            enabled: root.enabled;
-            mouse-cursor: root.enabled ? pointer : default;
-            clicked => { root.clicked(); }
-        }
-        key-pressed(event) => {
-            if event.text == " " || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            reject
-        }
     }
 }
 
@@ -408,7 +372,8 @@ component CopyButton inherits Rectangle {
 
     width: 32px;
     height: 32px;
-    border-radius: 8px;
+    // In a box's header, the box's own 4px corners; on its own, rounder.
+    border-radius: root.ghost ? 4px : 8px;
     background: touch.pressed ? Palette.alternate-background.darker(0.1)
         : touch.has-hover ? Palette.alternate-background
         : root.ghost ? transparent : Palette.background;
@@ -491,7 +456,6 @@ component NoteBox inherits Rectangle {
     in property <string> copy-label;
     callback copy();
     callback edited(string);
-    out property <bool> has-focus: input.has-focus;
 
     property <length> pad: 12px;
     out property <length> header-height: 36px;
@@ -638,7 +602,7 @@ component NoteBox inherits Rectangle {
 component HeaderPicker inherits Rectangle {
     in property <[string]> model;
     in property <int> current-index;
-    /// For screen readers: "Summary model".
+    /// For screen readers: "Result model".
     in property <string> label;
     callback selected(int);
     /// The row the keyboard is on while the list is open.
@@ -646,7 +610,8 @@ component HeaderPicker inherits Rectangle {
 
     height: 28px;
     width: row.preferred-width;
-    border-radius: 6px;
+    // Inside a box: its 4px corners.
+    border-radius: 4px;
     background: touch.pressed ? Palette.alternate-background.darker(0.1)
         : touch.has-hover ? Palette.alternate-background : transparent;
     animate background { duration: 150ms; easing: ease-out; }
@@ -798,8 +763,6 @@ component ShortcutField inherits Rectangle {
     in property <string> shortcut;
     in-out property <bool> capturing;
     callback start-capture();
-    /// A key while capturing: true when the capture is over.
-    callback key(string, bool, bool, bool, bool) -> bool;
     callback cancel-capture();
 
     height: 32px;
@@ -851,10 +814,9 @@ component ShortcutField inherits Rectangle {
                 }
                 return reject;
             }
-            if root.key(event.text, event.modifiers.control, event.modifiers.alt,
-                event.modifiers.shift, event.modifiers.meta) {
-                root.capturing = false;
-            }
+            // Capturing: the keys themselves are read from the window's
+            // events (main.rs, `read_shortcut_keys`), which ends the
+            // capture. Only modifiers reach here.
             accept
         }
     }
@@ -971,55 +933,29 @@ component RecordButton inherits Rectangle {
     }
 }
 
-// Ends the session. Quieter than the record button: a ring with a
-// square, beside it while a session is open.
-component StopButton inherits Rectangle {
-    in property <bool> enabled: true;
-    callback clicked();
+// Ends the session, or gives up on a result being written. Quieter
+// than the record button: a ring with a square, beside it.
+component StopButton inherits Pressable {
+    /// For screen readers: what stopping stops.
+    in property <string> label: "Stop recording";
 
     width: 44px;
     height: 44px;
     border-radius: self.width / 2;
-    background: touch.pressed ? Palette.alternate-background.darker(0.1)
-        : touch.has-hover ? Palette.alternate-background : Palette.background;
+    background: root.pressed ? Palette.alternate-background.darker(0.1)
+        : root.hovered ? Palette.alternate-background : Palette.background;
     border-width: 1px;
     border-color: Palette.border;
     animate background { duration: 150ms; easing: ease-out; }
-    accessible-role: button;
-    accessible-label: "Stop recording";
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled { root.clicked(); }
-    }
+    accessible-label: root.label;
+    ring-outset: 4px;
 
-    Rectangle {
-        width: parent.width + 8px;
-        height: parent.height + 8px;
-        border-radius: self.width / 2;
-        border-width: focus.has-focus ? 2px : 0px;
-        border-color: Palette.accent-background;
-    }
     Rectangle {
         width: 14px;
         height: 14px;
         border-radius: 3px;
         background: Palette.foreground;
         opacity: root.enabled ? 1.0 : 0.4;
-    }
-    focus := FocusScope {
-        enabled: root.enabled;
-        touch := TouchArea {
-            enabled: root.enabled;
-            mouse-cursor: root.enabled ? pointer : default;
-            clicked => { root.clicked(); }
-        }
-        key-pressed(event) => {
-            if event.text == " " || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            reject
-        }
     }
 }
 
@@ -1164,49 +1100,49 @@ component TitleBar inherits Rectangle {
 // The edges of a window the app draws itself (Windows): a press there
 // starts the system's resize. Thin enough to leave the content alone.
 component ResizeEdges inherits Rectangle {
-    callback resize(string);
+    callback resize(ResizeEdge);
     property <length> edge: 5px;
     property <length> corner: 10px;
 
     TouchArea {
         x: root.corner; y: 0; width: parent.width - 2 * root.corner; height: root.edge;
         mouse-cursor: ns-resize;
-        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize("n"); } }
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.north); } }
     }
     TouchArea {
         x: root.corner; y: parent.height - root.edge; width: parent.width - 2 * root.corner; height: root.edge;
         mouse-cursor: ns-resize;
-        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize("s"); } }
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.south); } }
     }
     TouchArea {
         x: 0; y: root.corner; width: root.edge; height: parent.height - 2 * root.corner;
         mouse-cursor: ew-resize;
-        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize("w"); } }
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.west); } }
     }
     TouchArea {
         x: parent.width - root.edge; y: root.corner; width: root.edge; height: parent.height - 2 * root.corner;
         mouse-cursor: ew-resize;
-        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize("e"); } }
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.east); } }
     }
     TouchArea {
         x: 0; y: 0; width: root.corner; height: root.corner;
         mouse-cursor: nwse-resize;
-        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize("nw"); } }
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.north-west); } }
     }
     TouchArea {
         x: parent.width - root.corner; y: 0; width: root.corner; height: root.corner;
         mouse-cursor: nesw-resize;
-        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize("ne"); } }
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.north-east); } }
     }
     TouchArea {
         x: 0; y: parent.height - root.corner; width: root.corner; height: root.corner;
         mouse-cursor: nesw-resize;
-        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize("sw"); } }
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.south-west); } }
     }
     TouchArea {
         x: parent.width - root.corner; y: parent.height - root.corner; width: root.corner; height: root.corner;
         mouse-cursor: nwse-resize;
-        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize("se"); } }
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.south-east); } }
     }
 }
 
@@ -1321,6 +1257,7 @@ export component MainWindow inherits Window {
     in-out property <string> hotkey;
     /// The same in words, for the field.
     in property <string> hotkey-display;
+    /// The shortcut field is listening; main.rs reads the keys and ends it.
     in-out property <bool> capturing-shortcut;
     in property <[string]> hotkey-mode-labels: ["Toggle start / pause", "Toggle start / stop", "Hold to record"];
     in-out property <int> hotkey-mode-index;
@@ -1353,6 +1290,9 @@ export component MainWindow inherits Window {
     in property <string> speech-model-error;
     in property <string> settings-note;
     in property <bool> settings-note-is-error;
+    /// The page differs from what's saved: the footer offers Save and
+    /// Discard changes, and Close when there is nothing to save.
+    in property <bool> settings-dirty;
 
     // ── Updates (main.rs, update.rs) ──
     /// The update bar: "Ramble 0.2.3 is available", the download's
@@ -1393,6 +1333,9 @@ export component MainWindow inherits Window {
     callback fetch-models();
     callback save-settings();
     callback revert-settings();
+    /// A field on the settings page changed; main.rs compares the page
+    /// with what's saved.
+    callback settings-edited();
     callback open-models-folder();
     callback open-key-page();
     callback download-models();
@@ -1400,7 +1343,6 @@ export component MainWindow inherits Window {
     /// The theme changed (picked, or loaded): main.rs tells the window
     /// frame, so the macOS title bar buttons match.
     callback theme-changed(int);
-    callback shortcut-key(string, bool, bool, bool, bool) -> bool;
     callback shortcut-capture-cancelled();
     callback delete-models();
 
@@ -1413,7 +1355,7 @@ export component MainWindow inherits Window {
     callback zoom-window();
     callback minimize-window();
     callback close-window();
-    callback resize-window(string);
+    callback resize-window(ResizeEdge);
 
 
     property <bool> in-session: phase == Phase.listening || phase == Phase.paused;
@@ -1428,7 +1370,21 @@ export component MainWindow inherits Window {
         root.theme-changed(root.theme-index);
     }
     init => { root.apply-theme(); }
-    changed theme-index => { root.apply-theme(); }
+    changed theme-index => {
+        root.apply-theme();
+        root.settings-edited();
+    }
+    changed api-key => { root.settings-edited(); }
+    changed server-url => { root.settings-edited(); }
+    changed model => { root.settings-edited(); }
+    changed silence-secs => { root.settings-edited(); }
+    changed hotkey => { root.settings-edited(); }
+    changed hotkey-mode-index => { root.settings-edited(); }
+    changed auto-send => { root.settings-edited(); }
+    changed auto-copy => { root.settings-edited(); }
+    changed start-in-tray => { root.settings-edited(); }
+    changed vocabulary => { root.settings-edited(); }
+    changed device-index => { root.settings-edited(); }
     property <bool> busy: phase == Phase.preparing || phase == Phase.finishing
         || phase == Phase.summarizing;
     /// The transcript is the person's to edit whenever no words are
@@ -1464,7 +1420,7 @@ export component MainWindow inherits Window {
             Rectangle { horizontal-stretch: 1; }
             VerticalLayout {
                 horizontal-stretch: 1000;
-                max-width: Space.page-max;
+                max-width: Space.reading-max;
                 padding-left: Space.page-x;
                 padding-right: Space.page-x;
                 padding-top: Space.page-top;
@@ -1502,6 +1458,7 @@ export component MainWindow inherits Window {
                             text: "Update and restart";
                             primary: true;
                             // Not mid-recording: the restart would end it.
+                            // The bar's words say so (main.rs).
                             enabled: root.phase == Phase.idle;
                             clicked => { root.update-clicked(); }
                         }
@@ -1517,17 +1474,20 @@ export component MainWindow inherits Window {
                 // pausing and stopping change words and colors, never the
                 // layout, so nothing below moves.
                 HorizontalLayout {
-                    height: 72px;
+                    // Taller only to show an error whole.
+                    min-height: 72px;
                     spacing: Space.group;
                     RecordButton {
                         phase: root.phase;
                         clicked => { root.record-clicked(); }
                     }
-                    // Always there; only usable during a session.
+                    // Always there; usable during a session, and while a
+                    // result is being written, to give up on it.
                     VerticalLayout {
                         alignment: center;
                         StopButton {
-                            enabled: root.in-session && !root.busy;
+                            enabled: (root.in-session && !root.busy) || root.phase == Phase.summarizing;
+                            label: root.phase == Phase.summarizing ? "Stop writing the result" : "Stop recording";
                             clicked => { root.stop-clicked(); }
                         }
                     }
@@ -1539,9 +1499,10 @@ export component MainWindow inherits Window {
                         spacing: Space.row;
                         // Two lines, a fixed height: what is happening and the
                         // mic, then the time (or, idle, the shortcut). An error
-                        // takes both lines.
+                        // takes both lines, and more when it needs them: its
+                        // end says what to do, so it is never cut.
                         Rectangle {
-                            height: 44px;
+                            height: root.status-is-error ? max(44px, error-text.preferred-height) : 44px;
                             if !root.status-is-error: HorizontalLayout {
                                 y: 0;
                                 height: 22px;
@@ -1583,17 +1544,16 @@ export component MainWindow inherits Window {
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
-                            if root.status-is-error: Text {
+                            error-text := Text {
                                 y: 0;
                                 width: parent.width;
-                                height: parent.height;
-                                text: root.status;
+                                visible: root.status-is-error;
+                                text: root.status-is-error ? root.status : "";
                                 color: Theme.error;
                                 // A size down from the news line: an error says
-                                // what to do, and that has to fit two lines.
+                                // what to do, and it should fit two lines.
                                 font-size: Type.body;
                                 wrap: word-wrap;
-                                overflow: elide;
                                 vertical-alignment: top;
                             }
                         }
@@ -1643,6 +1603,7 @@ export component MainWindow inherits Window {
                             // The picked prompt, in Settings → Prompts.
                             edit-link := TextLink {
                                 text: "Edit";
+                                label: "Edit prompt";
                                 clicked => {
                                     root.focus-prompt-text = true;
                                     root.edit-prompt();
@@ -1715,7 +1676,7 @@ export component MainWindow inherits Window {
                                 result-box.header-end - result-box.header-start + 8px);
                             model: root.model-picker-labels;
                             current-index: root.model-picker-index;
-                            label: "Summary model";
+                            label: "Result model";
                             selected(i) => {
                                 root.model-picker-index = i;
                                 root.model-picked(i);
@@ -1914,9 +1875,6 @@ export component MainWindow inherits Window {
                                                 shortcut: root.hotkey-display;
                                                 capturing <=> root.capturing-shortcut;
                                                 start-capture => { root.shortcut-capture-started(); }
-                                                key(text, ctrl, alt, shift, meta) => {
-                                                    root.shortcut-key(text, ctrl, alt, shift, meta)
-                                                }
                                                 cancel-capture => { root.shortcut-capture-cancelled(); }
                                             }
                                         }
@@ -2001,7 +1959,7 @@ export component MainWindow inherits Window {
                                                 clicked => { root.prompt-add(); }
                                             }
                                             AppButton {
-                                                text: "Delete";
+                                                text: "Delete prompt";
                                                 // One prompt always stays: the record page needs one.
                                                 enabled: root.prompt-items.length > 1;
                                                 clicked => { root.prompt-delete(); }
@@ -2060,16 +2018,17 @@ export component MainWindow inherits Window {
                                 if root.settings-tab == 3: VerticalLayout {
                                     spacing: Space.group;
 
-                                    // Summary: a service on the internet, with a key.
+                                    // Result: what turns the transcript into the result,
+                                    // a service on the internet or a local server.
                                     VerticalLayout {
                                         spacing: Space.row;
                                         VerticalLayout {
                                             spacing: Space.tight;
-                                            SubHeading { text: "Summary"; }
+                                            SubHeading { text: "Result"; }
                                             Label {
                                                 text: root.local-server
-                                                    ? "Writes the summary, the clean text and translations with a model on this computer. Nothing leaves it"
-                                                    : "Writes the summary, the clean text and translations. Needs an API key from the service";
+                                                    ? "Writes the result with a model on this computer: summaries, clean text, translations. Nothing leaves it"
+                                                    : "Writes the result: summaries, clean text, translations. Needs an API key from the service";
                                                 wrap: word-wrap;
                                             }
                                         }
@@ -2080,7 +2039,7 @@ export component MainWindow inherits Window {
                                                 horizontal-stretch: 1;
                                                 model: root.provider-labels;
                                                 current-index <=> root.provider-index;
-                                                accessible-label: "Summary provider";
+                                                accessible-label: "Result provider";
                                                 selected => { root.provider-switched(self.current-index); }
                                             }
                                         }
@@ -2123,7 +2082,7 @@ export component MainWindow inherits Window {
                                                 LineEdit {
                                                     horizontal-stretch: 1;
                                                     text <=> root.model;
-                                                    accessible-label: "Summary model";
+                                                    accessible-label: "Result model";
                                                 }
                                                 AppButton {
                                                     text: root.fetching-models ? "Fetching…" : "Fetch list";
@@ -2193,7 +2152,7 @@ export component MainWindow inherits Window {
                                                 clicked => { root.download-models(); }
                                             }
                                             if root.speech-model-ready: AppButton {
-                                                text: "Delete";
+                                                text: "Delete model";
                                                 enabled: root.phase == Phase.idle;
                                                 clicked => { root.delete-models(); }
                                             }
@@ -2248,20 +2207,26 @@ export component MainWindow inherits Window {
                     spacing: Space.row;
                     Text {
                         horizontal-stretch: 1;
-                        text: root.settings-note;
+                        text: root.settings-note != "" ? root.settings-note
+                            : root.settings-dirty ? "Unsaved changes" : "";
                         color: root.settings-note-is-error ? Theme.error : Palette.foreground;
                         font-size: Type.meta;
                         vertical-alignment: center;
                         wrap: word-wrap;
                     }
-                    AppButton {
+                    if root.settings-dirty: AppButton {
                         text: "Discard changes";
                         clicked => { root.revert-settings(); }
                     }
-                    AppButton {
+                    if root.settings-dirty: AppButton {
                         text: "Save";
                         primary: true;
                         clicked => { root.save-settings(); }
+                    }
+                    if !root.settings-dirty: AppButton {
+                        text: "Close";
+                        primary: true;
+                        clicked => { root.settings-open = false; }
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }

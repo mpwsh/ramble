@@ -11,25 +11,32 @@
 
 slint::include_modules!();
 
+mod flow;
 mod instance;
+mod prompts;
+mod settings;
 mod shortcut;
 mod titlebar;
 mod update;
 
 use std::cell::RefCell;
-use std::mem;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use ramble_core::config::LANGUAGES;
 use ramble_core::{
-    Config, Engine, Event, HotkeyMode, Prompt, Provider, State, StopReason, Theme, capture, llm,
-    models,
+    Config, Engine, Event, HotkeyMode, LoadProblem, Provider, State, Theme, capture, models,
 };
-use slint::{ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
+/// Whether the window is on screen, for the engine's threads: the mic
+/// level, ten times a second, isn't sent to a window nobody sees.
+static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     // Before the logger: a second copy exits without touching the
@@ -46,15 +53,31 @@ fn main() {
     )
     .target(env_logger::Target::Pipe(Box::new(LogSink::open())))
     .init();
+    // A panic in a build with no console (Windows) would leave no trace
+    // otherwise: it goes to the log first.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!(
+            "panic: {info}\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+        default_hook(info);
+    }));
 
     // Before the first window exists: the title bar is set at creation.
     let frame = titlebar::setup();
     let ui = MainWindow::new().expect("create the window");
     ui.set_custom_titlebar(frame != titlebar::Frame::System);
     ui.set_own_controls(frame == titlebar::Frame::Own);
-    let cfg = Config::load();
+    let ramble_core::Loaded {
+        config: cfg,
+        problem: load_problem,
+    } = Config::load();
 
     let sink: ramble_core::Sink = Arc::new(|event: Event| {
+        if matches!(event, Event::Level(_)) && !WINDOW_SHOWN.load(Ordering::Relaxed) {
+            return;
+        }
         let _ = slint::invoke_from_event_loop(move || with_app(|app| app.on_event(event)));
     });
     let app = App {
@@ -62,13 +85,19 @@ fn main() {
         tray: None,
         engine: Engine::new(sink),
         draft: cfg.clone(),
+        page_saved: cfg.clone(),
         cfg,
         phase: State::Idle,
+        saving_off: matches!(load_problem, Some(LoadProblem::Stuck(_))),
+        load_problem,
+        summary_pending: false,
+        restart_into: None,
         devices: Vec::new(),
         languages: Vec::new(),
         clipboard: None,
         hotkeys: None,
         hotkey: None,
+        hotkey_handler_set: false,
         recorded: Duration::ZERO,
         listening_since: None,
         send_after_stop: false,
@@ -122,9 +151,7 @@ fn main() {
         with_app(|app| {
             app.ui.set_settings_tab(3);
             app.ui.set_settings_open(true);
-            app.read_settings_page();
-            app.refresh_devices();
-            app.show_speech_model();
+            app.settings_opened();
         });
     });
     ui.on_edit_prompt(|| with_app(App::edit_prompt));
@@ -136,20 +163,15 @@ fn main() {
     ui.on_quick_options_changed(|| with_app(App::quick_options_changed));
     ui.on_provider_switched(|i| with_app(move |app| app.provider_switched(i)));
     ui.on_fetch_models(|| with_app(App::fetch_models));
-    ui.on_settings_opened(|| {
-        with_app(|app| {
-            app.read_settings_page();
-            app.refresh_devices();
-            app.show_speech_model();
-        });
-    });
+    ui.on_settings_opened(|| with_app(App::settings_opened));
     ui.on_drag_window(|| with_app(|app| titlebar::drag(app.ui.window())));
     ui.on_zoom_window(|| with_app(|app| titlebar::zoom(app.ui.window())));
     ui.on_minimize_window(|| with_app(|app| titlebar::minimize(app.ui.window())));
     ui.on_close_window(|| with_app(|app| titlebar::close(app.ui.window())));
-    ui.on_resize_window(|edge| with_app(move |app| titlebar::resize(app.ui.window(), &edge)));
+    ui.on_resize_window(|edge| with_app(move |app| titlebar::resize(app.ui.window(), edge)));
     ui.on_save_settings(|| with_app(App::save_settings));
     ui.on_revert_settings(|| with_app(App::revert_settings));
+    ui.on_settings_edited(|| with_app(App::settings_edited));
     ui.on_shortcut_capture_started(|| with_app(App::suspend_hotkey));
     ui.on_theme_changed(|index| {
         with_app(move |app| {
@@ -161,15 +183,7 @@ fn main() {
         });
     });
     ui.on_shortcut_capture_cancelled(|| with_app(App::register_hotkey));
-    ui.on_shortcut_key(|text, ctrl, alt, shift, meta| {
-        let mods = shortcut::Mods {
-            ctrl,
-            alt,
-            shift,
-            meta,
-        };
-        with_app_ret(|app| app.shortcut_key(&text, mods)).unwrap_or(true)
-    });
+    read_shortcut_keys(&ui);
     ui.on_download_models(|| {
         with_app(|app| {
             if app.phase == State::Idle {
@@ -206,6 +220,7 @@ fn main() {
     // Without a tray (until it exists, or if it never does), closing
     // the window quits.
     ui.window().on_close_requested(|| {
+        WINDOW_SHOWN.store(false, Ordering::Relaxed);
         let _ = slint::quit_event_loop();
         slint::CloseRequestResponse::HideWindow
     });
@@ -213,6 +228,7 @@ fn main() {
     let start_hidden = with_app_ret(|app| app.cfg.start_in_tray).unwrap_or(false);
     if !start_hidden {
         ui.show().expect("show the window");
+        WINDOW_SHOWN.store(true, Ordering::Relaxed);
     }
 
     // Updates: once per start, never again while it runs. What an
@@ -238,7 +254,7 @@ fn main() {
             app.setup_hotkeys();
             if app.tray.is_none() && !app.ui.window().is_visible() {
                 // No tray to come back from: never start hidden.
-                let _ = app.ui.show();
+                app.show_window();
             }
         });
     });
@@ -256,8 +272,6 @@ const IDLE: &str = "Ready to record";
 const STATUS_DELAY: Duration = Duration::from_millis(300);
 /// The status line while the speech model loads at startup.
 const LOADING: &str = "Loading the speech model…";
-/// A hold shorter than this was a slip, not a recording.
-const SHORT_TAP: Duration = Duration::from_millis(400);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -280,6 +294,51 @@ fn with_app(f: impl FnOnce(&mut App) + 'static) {
     }
 }
 
+/// The shortcut field takes its keys from winit, before Slint: Slint
+/// names a key by the text it types (Option+P on macOS is "π", Option+E
+/// types nothing at all) and swaps Command and Control on macOS. A
+/// global shortcut needs the key and the modifiers as they are
+/// (`shortcut::capture`). Keys go on to Slint as usual whenever the
+/// field isn't listening.
+fn read_shortcut_keys(ui: &MainWindow) {
+    use slint::winit_030::winit::event::{ElementState, WindowEvent};
+    use slint::winit_030::winit::keyboard::ModifiersState;
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+
+    let weak = ui.as_weak();
+    let mut held = ModifiersState::empty();
+    ui.window()
+        .on_winit_window_event(move |_, event| match event {
+            WindowEvent::ModifiersChanged(m) => {
+                held = m.state();
+                EventResult::Propagate
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let Some(ui) = weak.upgrade() else {
+                    return EventResult::Propagate;
+                };
+                if !ui.get_capturing_shortcut() {
+                    return EventResult::Propagate;
+                }
+                let capture =
+                    shortcut::capture(&event.logical_key, event.physical_key, held.into());
+                if capture == shortcut::Capture::Pending {
+                    // A modifier: Slint keeps its own count of them.
+                    return EventResult::Propagate;
+                }
+                if event.state == ElementState::Pressed && !event.repeat {
+                    with_app(move |app| app.shortcut_key(capture));
+                }
+                EventResult::PreventDefault
+            }
+            _ => EventResult::Propagate,
+        });
+}
+
 fn with_app_ret<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|slot| slot.try_borrow_mut().ok()?.as_mut().map(f))
 }
@@ -292,15 +351,34 @@ struct App {
     cfg: Config,
     /// The settings page's edits, until Save.
     draft: Config,
+    /// The draft as the page read when it last matched `cfg`: a draft
+    /// that differs has unsaved changes.
+    page_saved: Config,
     phase: State,
+    /// What was wrong with the settings file at start, said once the
+    /// window is up.
+    load_problem: Option<LoadProblem>,
+    /// The settings file could not be read nor moved aside: nothing is
+    /// saved this run, so it isn't overwritten.
+    saving_off: bool,
+    /// A result was asked for and the engine hasn't taken it up yet: the
+    /// engine's next `Idle` is not the end of it.
+    summary_pending: bool,
+    /// An update is installed and waits for the recording, or the
+    /// result, to finish before it restarts into this.
+    restart_into: Option<PathBuf>,
     /// Input devices as listed on the settings page (after "System default").
     devices: Vec<String>,
     /// Languages as listed on the record page (after "Same as spoken").
     languages: Vec<String>,
     /// Kept open: on Linux the copied text lives only as long as this.
     clipboard: Option<arboard::Clipboard>,
+    /// Made when there is a shortcut to listen for, dropped when there
+    /// is none: on X11 it keeps a thread polling 20 times a second.
     hotkeys: Option<GlobalHotKeyManager>,
     hotkey: Option<HotKey>,
+    /// The OS's shortcut events are routed to the app (once).
+    hotkey_handler_set: bool,
     /// Time recorded in this session before the current stretch.
     recorded: Duration,
     /// When the current stretch of listening began.
@@ -407,12 +485,18 @@ impl App {
         self.show_quick_options();
         self.refresh_picker();
         self.check_local();
+        // Only while the window is up: the picker it fills can't be seen
+        // otherwise. Showing the window looks once.
         self.local_timer
             .start(slint::TimerMode::Repeated, LOCAL_CHECK_EVERY, || {
-                with_app(App::check_local);
+                with_app(|app| {
+                    if WINDOW_SHOWN.load(Ordering::Relaxed) {
+                        app.check_local();
+                    }
+                });
             });
-        self.refresh_devices();
         self.show_mic();
+        // Lists the microphones, too.
         self.fill_settings_page();
         self.set_phase(State::Idle);
         if models::parakeet_ready() {
@@ -422,6 +506,29 @@ impl App {
         } else {
             self.set_status(IDLE);
         }
+        match &self.load_problem {
+            Some(LoadProblem::SetAside(bad)) => self.show_error(&format!(
+                "Your settings could not be read, so Ramble started with the defaults. \
+                 The old file is kept as {}.",
+                bad.display()
+            )),
+            Some(LoadProblem::Stuck(_)) => self.show_error(
+                "Your settings could not be read, so Ramble is using the defaults and \
+                 won't save changes until it restarts.",
+            ),
+            None => {}
+        }
+    }
+
+    /// Writes the settings, unless the file could not be read at start
+    /// and would be lost.
+    fn save_config(&self) -> Result<(), ramble_core::Error> {
+        if self.saving_off {
+            return Err(ramble_core::Error::Config(
+                "the settings file could not be read at start".into(),
+            ));
+        }
+        self.cfg.save()
     }
 
     // ── Record page ──
@@ -460,10 +567,12 @@ impl App {
             .checked_sub(1)
             .and_then(|i| self.languages.get(i).cloned())
             .unwrap_or_default();
-        self.draft.prompt.clone_from(&self.cfg.prompt);
-        self.draft.translate_to.clone_from(&self.cfg.translate_to);
-        if let Err(e) = self.cfg.save() {
-            log::warn!("saving settings: {e}");
+        for page in [&mut self.draft, &mut self.page_saved] {
+            page.prompt.clone_from(&self.cfg.prompt);
+            page.translate_to.clone_from(&self.cfg.translate_to);
+        }
+        if let Err(e) = self.save_config() {
+            log::warn!("saving settings: {e:?}");
         }
     }
 
@@ -481,7 +590,8 @@ impl App {
                 self.recorded = Duration::ZERO;
                 self.send_after_stop = false;
                 self.set_status_soon("Starting…");
-                self.engine.start(self.cfg.clone());
+                self.engine
+                    .start(self.cfg.input_device.clone(), self.cfg.silence_stop_secs);
             }
             State::Listening => self.engine.pause(),
             State::Paused => self.engine.resume(),
@@ -489,9 +599,13 @@ impl App {
         }
     }
 
-    /// Ends the session. Nothing is sent.
+    /// Ends the session. Nothing is sent. While a result is being
+    /// written, gives up on it.
     fn stop(&mut self) {
-        if matches!(self.phase, State::Listening | State::Paused) {
+        if matches!(
+            self.phase,
+            State::Listening | State::Paused | State::Summarizing
+        ) {
             self.engine.stop();
         }
     }
@@ -520,7 +634,8 @@ impl App {
         }
         self.ui.set_result("".into());
         self.ui.set_usage("".into());
-        self.engine.summarize(self.cfg.clone(), transcript);
+        self.summary_pending = true;
+        self.engine.summarize(&self.cfg, transcript);
     }
 
     fn copy_result(&mut self) -> bool {
@@ -599,6 +714,10 @@ impl App {
             self.recorded += since.elapsed();
         }
         self.phase = state;
+        // The engine has the request: its next Idle is the request's end.
+        if state == State::Summarizing {
+            self.summary_pending = false;
+        }
         // The news line changes in the same frame as the state, never a
         // frame after it (the engine's own line arrives as a second
         // event, and "Listening" would sit beside "Mic off" meanwhile).
@@ -647,6 +766,10 @@ impl App {
                 self.ui.set_level(0.0);
             }
         }
+        self.show_update_offer();
+        if state == State::Idle && !self.summary_pending {
+            self.restart_if_waiting();
+        }
     }
 
     /// The two lines under the meter: time recorded (pauses left out),
@@ -655,13 +778,13 @@ impl App {
         let live = self.listening_since.map_or(Duration::ZERO, |s| s.elapsed());
         self.ui
             .set_duration(mmss((self.recorded + live).as_secs() as u32).into());
-        // After the time, on the same line: "00:42 · stops in 0:08
-        // without speech".
+        // After the time, on the same line: "0:42 · stops in 0:08 if
+        // quiet". Short: it has to fit the narrowest window.
         let countdown = if self.phase == State::Paused {
             "paused".to_owned()
         } else {
             let left = self.stop_after_secs.saturating_sub(self.quiet_secs);
-            format!("stops in {} without speech", mmss(left))
+            format!("stops in {} if quiet", mmss(left))
         };
         self.ui.set_countdown(countdown.into());
     }
@@ -693,26 +816,32 @@ impl App {
                 reason,
                 heard_speech,
             } => {
-                let send = mem::take(&mut self.send_after_stop)
-                    || (self.cfg.auto_send && reason != StopReason::Failed);
-                let short_tap = mem::take(&mut self.short_tap);
                 let previous = self.previous_note.take();
-                let empty = self.ui.get_transcript().trim().is_empty();
-                if empty && !heard_speech {
-                    // Nothing new: the note from before comes back.
-                    if let Some((transcript, result)) = previous {
-                        self.ui.set_transcript(transcript);
-                        self.ui.set_result(result);
+                let next = flow::after_stop(flow::Ended {
+                    send_asked: std::mem::take(&mut self.send_after_stop),
+                    auto_send: self.cfg.auto_send,
+                    reason,
+                    short_tap: std::mem::take(&mut self.short_tap),
+                    transcript_empty: self.ui.get_transcript().trim().is_empty(),
+                    heard_speech,
+                });
+                match next {
+                    flow::AfterStop::RestorePrevious { say } => {
+                        if let Some((transcript, result)) = previous {
+                            self.ui.set_transcript(transcript);
+                            self.ui.set_result(result);
+                        }
+                        match say {
+                            flow::Say::Ready => self.set_status(IDLE),
+                            flow::Say::NoSpeech => self.show_error(
+                                "No speech was heard. Check the microphone in Settings, then \
+                                 record again.",
+                            ),
+                            flow::Say::Nothing => {}
+                        }
                     }
-                    if short_tap {
-                        self.set_status(IDLE);
-                    } else if reason != StopReason::Failed {
-                        self.show_error(
-                            "No speech was heard. Check the microphone in Settings, then record again.",
-                        );
-                    }
-                } else if send && !empty {
-                    self.summarize();
+                    flow::AfterStop::Send => self.summarize(),
+                    flow::AfterStop::Keep => {}
                 }
             }
             Event::Result { text, usage } => {
@@ -751,7 +880,7 @@ impl App {
                 // Started from the tray or the shortcut: say it where
                 // it can be seen.
                 if !self.ui.window().is_visible() {
-                    let _ = self.ui.show();
+                    self.show_window();
                 }
             }
         }
@@ -760,17 +889,57 @@ impl App {
     /// A newer release: offer it in the bar.
     fn offer_update(&mut self, release: update::Release) {
         log::info!("Ramble {} is available", release.version);
-        self.ui.set_update_text(
+        self.ui.set_update_offered(true);
+        self.ui.set_update_failed(false);
+        self.update = Some(release);
+        self.show_update_offer();
+    }
+
+    /// The offer's words: while a recording or a result is under way the
+    /// button is off, and the bar says why.
+    fn show_update_offer(&self) {
+        let (Some(release), true) = (&self.update, self.ui.get_update_offered()) else {
+            return;
+        };
+        let text = if self.phase == State::Idle {
             format!(
                 "Ramble {} is available. You have {}.",
                 release.version,
                 update::CURRENT
             )
-            .into(),
+        } else {
+            format!(
+                "Ramble {} is available. Update when this recording is done.",
+                release.version
+            )
+        };
+        self.ui.set_update_text(text.into());
+    }
+
+    /// An installed update starts once nothing is under way: a restart
+    /// mid-recording would end it.
+    fn restart_if_waiting(&mut self) {
+        if self.phase != State::Idle || self.summary_pending {
+            return;
+        }
+        let Some(exe) = self.restart_into.take() else {
+            return;
+        };
+        match update::relaunch(&exe) {
+            Ok(()) => {
+                let _ = slint::quit_event_loop();
+            }
+            Err(e) => self.update_failed(&e),
+        }
+    }
+
+    fn update_failed(&self, detail: &str) {
+        log::warn!("update: {detail}");
+        self.ui.set_update_text(
+            "Could not update. Try again at the next start, or get it from the download page."
+                .into(),
         );
-        self.ui.set_update_offered(true);
-        self.ui.set_update_failed(false);
-        self.update = Some(release);
+        self.ui.set_update_failed(true);
     }
 
     /// "Update and restart": download, check, install, restart. The
@@ -815,15 +984,18 @@ impl App {
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|app| {
                     app.update_timer.stop();
-                    let failed = match result {
-                        Ok(exe) => update::relaunch(&exe).err(),
-                        Err(e) => Some(e),
-                    };
-                    if let Some(e) = failed {
-                        log::warn!("update: {e}");
-                        app.ui
-                            .set_update_text(format!("Couldn't update: {e}.").into());
-                        app.ui.set_update_failed(true);
+                    match result {
+                        Ok(exe) => {
+                            // A recording started during the download:
+                            // the restart waits for it (set_phase).
+                            app.restart_into = Some(exe);
+                            app.ui.set_update_text(
+                                "Update installed. Ramble restarts when this recording is done."
+                                    .into(),
+                            );
+                            app.restart_if_waiting();
+                        }
+                        Err(e) => app.update_failed(&e),
                     }
                 });
             });
@@ -838,535 +1010,17 @@ impl App {
         self.ui.set_update_failed(false);
     }
 
-    fn show_window(&self) {
+    fn show_window(&mut self) {
         use slint::winit_030::WinitWindowAccessor;
+        let was_hidden = !WINDOW_SHOWN.swap(true, Ordering::Relaxed);
         let _ = self.ui.show();
         // Bring it forward if it was minimized or behind other windows.
         self.ui.window().set_minimized(false);
         self.ui.window().with_winit_window(|w| w.focus_window());
-    }
-
-    // ── Settings page ──
-
-    /// The speech model section: is it on disk, and how big.
-    fn show_speech_model(&self) {
-        let ready = models::parakeet_ready();
-        self.ui
-            .set_speech_model_name(models::SPEECH_MODEL_NAME.into());
-        self.ui.set_speech_model_ready(ready);
-        let mb = models::disk_usage() / 1_048_576;
-        self.ui.set_speech_model_status(
-            if ready {
-                format!("Downloaded · {mb} MB")
-            } else {
-                "Not downloaded. It downloads on your first recording, or now: about 670 MB"
-                    .to_owned()
-            }
-            .into(),
-        );
-    }
-
-    fn refresh_devices(&mut self) {
-        let mut devices = capture::input_device_names();
-        let wanted = self.draft.input_device.clone();
-        if !wanted.is_empty() && !devices.contains(&wanted) {
-            // Keep the saved choice listed while it is unplugged.
-            devices.push(wanted.clone());
+        if was_hidden {
+            // The local server wasn't looked for while hidden.
+            self.check_local();
         }
-        let index = if wanted.is_empty() {
-            0
-        } else {
-            devices
-                .iter()
-                .position(|d| *d == wanted)
-                .map_or(0, |i| i + 1)
-        };
-        self.ui.set_device_labels(strings(
-            std::iter::once("System default".to_owned()).chain(devices.iter().cloned()),
-        ));
-        self.ui.set_device_index(index as i32);
-        self.devices = devices;
-    }
-
-    fn fill_settings_page(&mut self) {
-        let ui = &self.ui;
-        let d = &self.draft;
-        let provider = Provider::ALL
-            .iter()
-            .position(|&p| p == d.provider)
-            .unwrap_or(0);
-        ui.set_provider_index(provider as i32);
-        self.show_provider_fields();
-        ui.set_silence_secs(d.silence_stop_secs as i32);
-        ui.set_hotkey(d.hotkey.clone().into());
-        ui.set_hotkey_display(shortcut::display(&d.hotkey).into());
-        ui.set_hotkey_mode_index(
-            HotkeyMode::ALL
-                .iter()
-                .position(|&m| m == d.hotkey_mode)
-                .unwrap_or(0) as i32,
-        );
-        ui.set_auto_send(d.auto_send);
-        ui.set_theme_index(Theme::ALL.iter().position(|&t| t == d.theme).unwrap_or(0) as i32);
-        ui.set_vocabulary(d.vocabulary.clone().into());
-        ui.set_auto_copy(d.auto_copy);
-        ui.set_start_in_tray(d.start_in_tray);
-        self.show_speech_model();
-        self.refresh_devices();
-        let picked = self
-            .draft
-            .prompts
-            .iter()
-            .position(|p| p.name == self.draft.prompt)
-            .unwrap_or(0);
-        self.show_prompt_list();
-        self.show_prompt_editor(picked as i32);
-    }
-
-    fn show_provider_fields(&self) {
-        let p = self.draft.provider;
-        let s = self.draft.provider_settings(p);
-        self.ui.set_api_key(s.api_key.clone().into());
-        self.ui.set_api_key_placeholder(
-            if std::env::var(p.key_env()).is_ok_and(|k| !k.trim().is_empty()) {
-                format!("Using {} from the environment", p.key_env())
-            } else {
-                match p {
-                    Provider::Anthropic => "sk-ant-…",
-                    Provider::Google => "AIza…",
-                    Provider::OpenAi | Provider::DeepSeek => "sk-…",
-                    Provider::Local => "",
-                }
-                .to_owned()
-            }
-            .into(),
-        );
-        let site = p.key_url().trim_start_matches("https://");
-        let site = site.split('/').next().unwrap_or(site);
-        self.ui.set_key_link(
-            if p == Provider::Local {
-                format!("Get Ollama at {site}")
-            } else {
-                format!("Get a key at {site}")
-            }
-            .into(),
-        );
-        self.ui.set_local_server(p == Provider::Local);
-        self.ui.set_server_url(self.draft.base_url(p).into());
-        self.ui.set_model(s.model.clone().into());
-        self.ui.set_model_choices(strings(Vec::new()));
-    }
-
-    /// Copies the page's fields into the draft.
-    fn read_settings_page(&mut self) {
-        let ui = &self.ui;
-        let p = self.draft.provider;
-        let s = self.draft.provider_settings_mut(p);
-        s.api_key = ui.get_api_key().trim().to_owned();
-        s.model = ui.get_model().trim().to_owned();
-        if p == Provider::Local {
-            s.base_url = ui.get_server_url().trim().to_owned();
-        }
-        let d = &mut self.draft;
-        d.silence_stop_secs = u32::try_from(ui.get_silence_secs())
-            .unwrap_or(10)
-            .clamp(10, 1800);
-        d.hotkey = ui.get_hotkey().trim().to_owned();
-        d.hotkey_mode = usize::try_from(ui.get_hotkey_mode_index())
-            .ok()
-            .and_then(|i| HotkeyMode::ALL.get(i).copied())
-            .unwrap_or_default();
-        d.auto_send = ui.get_auto_send();
-        d.theme = usize::try_from(ui.get_theme_index())
-            .ok()
-            .and_then(|i| Theme::ALL.get(i).copied())
-            .unwrap_or_default();
-        d.vocabulary = ui.get_vocabulary().trim().to_owned();
-        d.auto_copy = ui.get_auto_copy();
-        d.start_in_tray = ui.get_start_in_tray();
-        let device = usize::try_from(ui.get_device_index()).unwrap_or(0);
-        d.input_device = device
-            .checked_sub(1)
-            .and_then(|i| self.devices.get(i).cloned())
-            .unwrap_or_default();
-    }
-
-    fn provider_switched(&mut self, index: i32) {
-        self.read_settings_page();
-        self.draft.provider = usize::try_from(index)
-            .ok()
-            .and_then(|i| Provider::ALL.get(i).copied())
-            .unwrap_or_default();
-        self.show_provider_fields();
-        self.ui.set_model_error("".into());
-        self.note("");
-    }
-
-    fn fetch_models(&mut self) {
-        self.read_settings_page();
-        let provider = self.draft.provider;
-        let key = match self.draft.api_key(provider) {
-            Some(key) => key,
-            None if !provider.needs_key() => String::new(),
-            None => {
-                self.ui
-                    .set_model_error("Add an API key first, then fetch the list.".into());
-                return;
-            }
-        };
-        let base_url = self.draft.base_url(provider);
-        self.ui.set_fetching_models(true);
-        self.ui.set_model_error("".into());
-        std::thread::spawn(move || {
-            let result = llm::list_models(provider, &key, &base_url);
-            let _ = slint::invoke_from_event_loop(move || {
-                with_app(move |app| app.models_fetched(provider, result));
-            });
-        });
-    }
-
-    fn models_fetched(
-        &mut self,
-        provider: Provider,
-        result: Result<Vec<String>, ramble_core::Error>,
-    ) {
-        self.ui.set_fetching_models(false);
-        if provider != self.draft.provider {
-            return; // switched away meanwhile
-        }
-        match result {
-            Ok(models) if models.is_empty() => self.ui.set_model_error(
-                if provider == Provider::Local {
-                    "No models installed yet. In a terminal: ollama pull qwen3.5:4b"
-                } else {
-                    "The list came back empty. Check that the key belongs to this provider."
-                }
-                .into(),
-            ),
-            Ok(models) => {
-                let n = models.len();
-                self.ui.set_model_choices(strings(
-                    std::iter::once("Choose from the list…".to_owned()).chain(models),
-                ));
-                self.ui.set_model_error("".into());
-                self.note(&if n == 1 {
-                    "1 model available".to_owned()
-                } else {
-                    format!("{n} models available")
-                });
-            }
-            // Shown on the settings page itself: no "in Settings" there.
-            Err(e) => self
-                .ui
-                .set_model_error(e.to_string().replace(" in Settings.", ".").into()),
-        }
-    }
-
-    fn save_settings(&mut self) {
-        self.read_settings_page();
-        self.ui.set_shortcut_error("".into());
-        if !self.draft.hotkey.is_empty()
-            && let Err(e) = HotKey::from_str(&self.draft.hotkey)
-        {
-            log::info!("shortcut {:?}: {e}", self.draft.hotkey);
-            self.ui.set_shortcut_error(
-                "Shortcut not recognized. Write it like ctrl+alt+Space.".into(),
-            );
-            self.note_error("Not saved. Fix the shortcut above, then save.");
-            return;
-        }
-        self.tidy_prompt_names();
-        // The record page's choices are saved as they change; keep them.
-        self.draft.translate_to.clone_from(&self.cfg.translate_to);
-        let hotkey_changed =
-            self.draft.hotkey != self.cfg.hotkey || self.draft.hotkey_mode != self.cfg.hotkey_mode;
-        self.cfg = self.draft.clone();
-        self.show_mic();
-        match self.cfg.save() {
-            Ok(()) => {
-                let path = Config::path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                log::info!("settings saved to {path}");
-                self.note("Saved");
-            }
-            Err(e) => {
-                log::warn!("saving settings: {e:?}");
-                self.note_error(&e.to_string());
-            }
-        }
-        if hotkey_changed {
-            self.register_hotkey();
-        }
-        self.show_quick_options();
-        self.show_prompt_list();
-        self.refresh_picker();
-        self.check_local();
-    }
-
-    fn revert_settings(&mut self) {
-        self.draft = self.cfg.clone();
-        self.fill_settings_page();
-        self.ui.set_model_error("".into());
-        self.ui.set_shortcut_error("".into());
-        self.note("Changes discarded");
-    }
-
-    /// A line under the settings page.
-    fn note(&self, text: &str) {
-        self.ui.set_settings_note(text.into());
-        self.ui.set_settings_note_is_error(false);
-    }
-
-    fn note_error(&self, text: &str) {
-        self.ui.set_settings_note(text.into());
-        self.ui.set_settings_note_is_error(true);
-    }
-
-    // ── Model picker, under the result ──
-
-    /// Lists what can write the result now: each service with a key, at
-    /// its chosen model, and each model the local server has, when it
-    /// answered. The chosen one stays listed even when it can't run, so
-    /// the picker never shows something else as chosen.
-    fn refresh_picker(&mut self) {
-        let mut picker: Vec<(Provider, String)> = Provider::ALL
-            .iter()
-            .filter(|&&p| p != Provider::Local && self.cfg.api_key(p).is_some())
-            .map(|&p| (p, self.cfg.model(p)))
-            .collect();
-        if let Some(models) = &self.local_models {
-            if models.is_empty() {
-                picker.push((Provider::Local, self.cfg.model(Provider::Local)));
-            }
-            picker.extend(models.iter().map(|m| (Provider::Local, m.clone())));
-        }
-        let current = (self.cfg.provider, self.cfg.model(self.cfg.provider));
-        let index = match picker.iter().position(|c| *c == current) {
-            Some(i) => i,
-            None if picker.is_empty() => 0,
-            None => {
-                picker.insert(0, current);
-                0
-            }
-        };
-        let available = |p: Provider| {
-            if p == Provider::Local {
-                self.local_models.is_some()
-            } else {
-                self.cfg.api_key(p).is_some()
-            }
-        };
-        let labels: Vec<String> = picker
-            .iter()
-            .map(|(p, m)| {
-                let mut label = format!("{} · {m}", short_label(*p));
-                if !available(*p) {
-                    label.push_str(if *p == Provider::Local {
-                        " (not running)"
-                    } else {
-                        " (no key)"
-                    });
-                }
-                label
-            })
-            .collect();
-        self.ui.set_model_picker_labels(strings(labels));
-        self.ui.set_model_picker_index(index as i32);
-        self.picker = picker;
-    }
-
-    /// Picked under the result: that provider and model write the next
-    /// result. Saved at once, like the prompt and the language.
-    fn model_picked(&mut self, index: i32) {
-        let Some((provider, model)) = usize::try_from(index)
-            .ok()
-            .and_then(|i| self.picker.get(i).cloned())
-        else {
-            return;
-        };
-        for cfg in [&mut self.cfg, &mut self.draft] {
-            cfg.provider = provider;
-            cfg.provider_settings_mut(provider).model.clone_from(&model);
-        }
-        if let Err(e) = self.cfg.save() {
-            log::warn!("saving settings: {e}");
-        }
-        self.refresh_picker();
-        // The settings page shows the same choice.
-        let shown = Provider::ALL
-            .iter()
-            .position(|&p| p == provider)
-            .unwrap_or(0);
-        self.ui.set_provider_index(shown as i32);
-        self.show_provider_fields();
-    }
-
-    /// Asks the local server which models it has: an answer means it is
-    /// running. In the background; the picker updates when it replies.
-    fn check_local(&mut self) {
-        if self.local_check_running {
-            return;
-        }
-        self.local_check_running = true;
-        let key = self.cfg.api_key(Provider::Local).unwrap_or_default();
-        let base = self.cfg.base_url(Provider::Local);
-        std::thread::spawn(move || {
-            let result = llm::list_models(Provider::Local, &key, &base);
-            let _ = slint::invoke_from_event_loop(move || {
-                with_app(move |app| {
-                    app.local_check_running = false;
-                    let models = result.ok();
-                    if models != app.local_models {
-                        log::debug!("local server: {models:?}");
-                        app.local_models = models;
-                        app.refresh_picker();
-                    }
-                });
-            });
-        });
-    }
-
-    // ── Settings → Prompts ──
-
-    /// "Edit" beside the Prompt picker: Settings → Prompts, with the
-    /// picked prompt open. Unsaved edits on the page stay; the prompt is
-    /// found in them by name.
-    fn edit_prompt(&mut self) {
-        self.ui.set_settings_tab(2);
-        self.ui.set_settings_open(true);
-        self.read_settings_page();
-        self.refresh_devices();
-        self.show_speech_model();
-        let i = self
-            .draft
-            .prompts
-            .iter()
-            .position(|p| p.name == self.cfg.prompt)
-            .unwrap_or(0);
-        self.show_prompt_editor(i as i32);
-    }
-
-    /// The prompt list on the settings page, from the draft.
-    fn show_prompt_list(&self) {
-        let items: Vec<StandardListViewItem> = self
-            .draft
-            .prompts
-            .iter()
-            .map(|p| StandardListViewItem::from(p.name.as_str()))
-            .collect();
-        self.ui
-            .set_prompt_items(ModelRc::new(VecModel::from(items)));
-    }
-
-    /// Opens prompt `index` in the editor below the list.
-    fn show_prompt_editor(&mut self, index: i32) {
-        let last = self.draft.prompts.len().saturating_sub(1);
-        let i = usize::try_from(index).unwrap_or(0).min(last);
-        let Some(prompt) = self.draft.prompts.get(i) else {
-            return;
-        };
-        self.ui.set_prompt_edit_index(i as i32);
-        self.ui.set_prompt_edit_name(prompt.name.clone().into());
-        self.ui.set_prompt_edit_text(prompt.text.clone().into());
-    }
-
-    /// The editor changed: the draft follows, and the list shows the
-    /// new name as it is typed. A renamed prompt stays the picked one.
-    fn prompt_edited(&mut self) {
-        let Some(i) = usize::try_from(self.ui.get_prompt_edit_index())
-            .ok()
-            .filter(|&i| i < self.draft.prompts.len())
-        else {
-            return;
-        };
-        let name = self.ui.get_prompt_edit_name().to_string();
-        let text = self.ui.get_prompt_edit_text().to_string();
-        let prompt = &mut self.draft.prompts[i];
-        if self.draft.prompt == prompt.name {
-            self.draft.prompt.clone_from(&name);
-        }
-        prompt.name.clone_from(&name);
-        prompt.text = text;
-        let items = self.ui.get_prompt_items();
-        if i < items.row_count() {
-            items.set_row_data(i, StandardListViewItem::from(name.as_str()));
-        }
-    }
-
-    fn prompt_add(&mut self) {
-        let name = self.draft.unused_prompt_name("New prompt");
-        self.draft.prompts.push(Prompt {
-            name,
-            text: String::new(),
-        });
-        self.show_prompt_list();
-        self.show_prompt_editor(self.draft.prompts.len() as i32 - 1);
-    }
-
-    /// Deletes the prompt in the editor. One always stays.
-    fn prompt_delete(&mut self) {
-        let i = usize::try_from(self.ui.get_prompt_edit_index()).unwrap_or(0);
-        if self.draft.prompts.len() < 2 || i >= self.draft.prompts.len() {
-            return;
-        }
-        let gone = self.draft.prompts.remove(i);
-        if self.draft.prompt == gone.name {
-            self.draft.prompt.clone_from(&self.draft.prompts[0].name);
-        }
-        self.show_prompt_list();
-        self.show_prompt_editor(i.min(self.draft.prompts.len() - 1) as i32);
-    }
-
-    /// Puts the built-in prompts back as they came: edited ones get
-    /// their text back, deleted ones return at the end. Prompts of your
-    /// own stay. Discard changes undoes it.
-    fn prompts_restore(&mut self) {
-        for builtin in Prompt::builtins() {
-            match self
-                .draft
-                .prompts
-                .iter_mut()
-                .find(|p| p.name == builtin.name)
-            {
-                Some(p) => p.text = builtin.text,
-                None => self.draft.prompts.push(builtin),
-            }
-        }
-        let i = self.ui.get_prompt_edit_index();
-        self.show_prompt_list();
-        self.show_prompt_editor(i);
-        self.note("Built-in prompts restored. Save to keep them");
-    }
-
-    /// Before saving: every prompt has a name, and no two share one.
-    fn tidy_prompt_names(&mut self) {
-        let picked = self
-            .draft
-            .prompts
-            .iter()
-            .position(|p| p.name == self.draft.prompt);
-        let mut seen: Vec<String> = Vec::new();
-        for i in 0..self.draft.prompts.len() {
-            let mut name = self.draft.prompts[i].name.trim().to_owned();
-            if name.is_empty() {
-                name = "Untitled prompt".to_owned();
-            }
-            if seen.contains(&name) {
-                let base = name.clone();
-                name = (2..)
-                    .map(|n| format!("{base} {n}"))
-                    .find(|c| !seen.contains(c))
-                    .unwrap_or(base);
-            }
-            seen.push(name.clone());
-            self.draft.prompts[i].name = name;
-        }
-        self.draft.prompt = picked
-            .and_then(|i| self.draft.prompts.get(i))
-            .or_else(|| self.draft.prompts.first())
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
     }
 
     // ── Tray and shortcut ──
@@ -1399,26 +1053,21 @@ impl App {
         });
         self.tray = Some(tray);
         // With a tray, closing the window hides it; recording goes on.
-        self.ui
-            .window()
-            .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+        self.ui.window().on_close_requested(|| {
+            WINDOW_SHOWN.store(false, Ordering::Relaxed);
+            slint::CloseRequestResponse::HideWindow
+        });
         let phase = self.phase;
         self.set_phase(phase);
     }
 
     fn setup_hotkeys(&mut self) {
-        match GlobalHotKeyManager::new() {
-            Ok(m) => self.hotkeys = Some(m),
-            Err(e) => {
-                log::warn!("global shortcuts unavailable: {e}");
-                return;
-            }
-        }
         // Called on the OS's hotkey thread, on press and on release.
         GlobalHotKeyEvent::set_event_handler(Some(|e: GlobalHotKeyEvent| {
             let pressed = e.state == HotKeyState::Pressed;
             let _ = slint::invoke_from_event_loop(move || with_app(move |app| app.hotkey(pressed)));
         }));
+        self.hotkey_handler_set = true;
         self.register_hotkey();
     }
 
@@ -1429,39 +1078,22 @@ impl App {
                 return; // the OS repeating a held key
             }
             self.hotkey_down = true;
-            match self.cfg.hotkey_mode {
-                HotkeyMode::Toggle => self.record_action(),
-                HotkeyMode::StartStop => match self.phase {
-                    State::Idle => self.record_action(),
-                    State::Listening | State::Paused => self.stop(),
-                    State::Preparing | State::Finishing | State::Summarizing => {}
-                },
-                HotkeyMode::Hold => match self.phase {
-                    State::Idle | State::Paused => {
-                        self.held_since = Some(Instant::now());
-                        self.record_action();
-                    }
-                    // Already recording (started with the button): the
-                    // release must not stop what the press didn't start.
-                    State::Listening | State::Preparing | State::Finishing | State::Summarizing => {
-                    }
-                },
+            match flow::press(self.cfg.hotkey_mode, self.phase) {
+                flow::Press::Record => self.record_action(),
+                flow::Press::Stop => self.stop(),
+                flow::Press::HoldStart => {
+                    self.held_since = Some(Instant::now());
+                    self.record_action();
+                }
+                flow::Press::Nothing => {}
             }
         } else {
             self.hotkey_down = false;
-            let Some(since) = self.held_since.take() else {
-                return;
-            };
-            if !matches!(
-                self.phase,
-                State::Preparing | State::Listening | State::Paused
-            ) {
-                return;
+            let held_for = self.held_since.take().map(|since| since.elapsed());
+            if let flow::Release::Stop { short_tap } = flow::release(held_for, self.phase) {
+                self.short_tap = short_tap;
+                self.engine.stop();
             }
-            if since.elapsed() < SHORT_TAP {
-                self.short_tap = true;
-            }
-            self.engine.stop();
         }
     }
 
@@ -1474,39 +1106,61 @@ impl App {
         }
     }
 
-    /// A key pressed in the shortcut field; true when the capture is over.
-    fn shortcut_key(&mut self, text: &str, mods: shortcut::Mods) -> bool {
-        let new = match shortcut::capture(text, mods) {
-            shortcut::Capture::Pending => return false,
+    /// A key pressed in the shortcut field, other than a modifier: the
+    /// capture is over.
+    fn shortcut_key(&mut self, capture: shortcut::Capture) {
+        self.ui.set_capturing_shortcut(false);
+        let new = match capture {
+            shortcut::Capture::Pending => return,
             shortcut::Capture::Cancel => None,
             shortcut::Capture::Clear => Some(String::new()),
             shortcut::Capture::Set(s) => Some(s),
+            shortcut::Capture::Unusable => {
+                self.ui.set_shortcut_error(shortcut::UNUSABLE.into());
+                None
+            }
         };
         if let Some(new) = new {
             self.ui.set_shortcut_error("".into());
             self.ui.set_hotkey_display(shortcut::display(&new).into());
             self.ui.set_hotkey(new.into());
-            self.note("Save to use the new shortcut");
         }
         // The saved shortcut works again until Save applies the new one.
         self.register_hotkey();
-        true
     }
 
     fn register_hotkey(&mut self) {
-        let Some(manager) = &self.hotkeys else {
-            self.ui.set_hotkey_hint("".into());
-            return;
-        };
-        if let Some(old) = self.hotkey.take() {
+        if let (Some(manager), Some(old)) = (&self.hotkeys, self.hotkey.take()) {
             let _ = manager.unregister(old);
         }
         self.ui.set_hotkey_hint("".into());
-        let text = self.cfg.hotkey.trim();
-        if text.is_empty() {
+        let text = self.cfg.hotkey.trim().to_owned();
+        if text.is_empty() || !self.hotkey_handler_set {
+            // Nothing to listen for: no listener (on X11, its thread
+            // polls 20 times a second).
+            self.hotkeys = None;
             return;
         }
+        if self.hotkeys.is_none() {
+            match GlobalHotKeyManager::new() {
+                Ok(m) => self.hotkeys = Some(m),
+                Err(e) => {
+                    log::warn!("global shortcuts unavailable: {e}");
+                    return;
+                }
+            }
+        }
+        let Some(manager) = &self.hotkeys else {
+            return;
+        };
+        let text = text.as_str();
         let words = shortcut::display(text);
+        // X11 only: on Wayland, apps of its own never pass the key on.
+        let from = if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            "from X11 apps"
+        } else {
+            "from anywhere"
+        };
         match HotKey::from_str(text)
             .map_err(|e| e.to_string())
             .and_then(|hk| {
@@ -1519,8 +1173,8 @@ impl App {
                 self.ui.set_hotkey_hint(
                     match self.cfg.hotkey_mode {
                         HotkeyMode::Hold => format!("Hold {words} to record"),
-                        HotkeyMode::Toggle => format!("Start or pause from anywhere: {words}"),
-                        HotkeyMode::StartStop => format!("Start or stop from anywhere: {words}"),
+                        HotkeyMode::Toggle => format!("Start or pause {from}: {words}"),
+                        HotkeyMode::StartStop => format!("Start or stop {from}: {words}"),
                     }
                     .into(),
                 );
@@ -1543,11 +1197,17 @@ struct LogSink {
 impl LogSink {
     /// This run's log file, the last run's kept as `ramble.old.log`. No
     /// file when the folder cannot be made: stderr still gets it all.
+    /// Readable by this account only: at debug level it holds what was
+    /// said.
     fn open() -> Self {
         let file = Config::log_path().and_then(|path| {
             std::fs::create_dir_all(path.parent()?).ok()?;
             let _ = std::fs::rename(&path, path.with_file_name("ramble.old.log"));
-            std::fs::File::create(&path).ok()
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options.open(&path).ok()
         });
         Self { file }
     }

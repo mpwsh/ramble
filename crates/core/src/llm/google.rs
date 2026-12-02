@@ -5,19 +5,16 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::http::{agent, net_err, read_json};
+use super::http::{agent, env_base, net_err, read_json};
 use super::{Completion, Request, Usage};
 use crate::Error;
 
-const DEFAULT_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
-
 /// `GEMINI_BASE_URL` if set (a proxy, or a test server), else the public API.
 fn base() -> String {
-    std::env::var("GEMINI_BASE_URL")
-        .ok()
-        .map(|b| b.trim_end_matches('/').to_owned())
-        .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE.to_owned())
+    env_base(
+        "GEMINI_BASE_URL",
+        "https://generativelanguage.googleapis.com/v1beta",
+    )
 }
 const SERVICE: &str = "Gemini";
 
@@ -36,7 +33,7 @@ pub(super) fn complete_at(base: &str, req: &Request) -> Result<Completion, Error
         .post(&format!("{base}/models/{model}:generateContent"))
         .header("x-goog-api-key", &req.api_key)
         .send_json(&body)
-        .map_err(|e| net_err(SERVICE, e))?;
+        .map_err(|e| net_err(SERVICE, &e))?;
     let json = read_json(resp, SERVICE)?;
     let text = text_of(&json);
     if text.is_empty()
@@ -45,13 +42,14 @@ pub(super) fn complete_at(base: &str, req: &Request) -> Result<Completion, Error
             .and_then(|r| r.as_str())
     {
         log::warn!("Gemini blocked the prompt: {reason}");
-        return Err(Error::Llm(
-            "Gemini declined to answer. Run it again, or pick another model.".into(),
+        return Err(Error::llm(
+            "Gemini declined to answer. Run it again, or pick another model.",
         ));
     }
     Ok(Completion {
         text,
         usage: usage_of(&json),
+        truncated: json.pointer("/candidates/0/finishReason") == Some(&json!("MAX_TOKENS")),
     })
 }
 
@@ -100,7 +98,7 @@ pub(super) fn list_models_at(base: &str, api_key: &str) -> Result<Vec<String>, E
             .get(&url)
             .header("x-goog-api-key", api_key)
             .call()
-            .map_err(|e| net_err(SERVICE, e))?;
+            .map_err(|e| net_err(SERVICE, &e))?;
         let json = read_json(resp, SERVICE)?;
         out.extend(text_models(&json));
         match json["nextPageToken"].as_str() {

@@ -21,15 +21,23 @@ pub struct Completion {
     pub text: String,
     /// `None` when the provider did not report it.
     pub usage: Option<Usage>,
+    /// The model stopped at its output limit: the end is missing.
+    pub truncated: bool,
 }
 
+/// The most a result may run to, in tokens: far more than a summary
+/// needs. A result that reaches it comes back with
+/// [`Completion::truncated`] set.
+pub(super) const MAX_OUTPUT_TOKENS: u32 = 8192;
+
 /// One request's worth of settings, copied out of [`Config`] so the
-/// worker thread never holds the config.
+/// thread that runs it never holds the config.
 #[derive(Debug, Clone)]
 pub struct Request {
     /// Who runs it.
     pub provider: Provider,
     /// The provider's API key; empty for a local server without one.
+    // TODO(keychain): an `ApiKey` type whose `Debug` prints nothing.
     pub api_key: String,
     /// The server, for a local model; empty for the public APIs.
     pub base_url: String,
@@ -47,30 +55,31 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// When the chosen provider has no API key, or no model is set.
+    /// When the transcript is empty, or the chosen provider has no API
+    /// key.
     pub fn from_config(cfg: &Config, transcript: &str) -> Result<Self, Error> {
+        if transcript.trim().is_empty() {
+            return Err(Error::llm(
+                "The transcript is empty. Record something first.",
+            ));
+        }
         let provider = cfg.provider;
         let api_key = match cfg.api_key(provider) {
             Some(key) => key,
             None if !provider.needs_key() => String::new(),
             None => {
-                return Err(Error::Llm(format!(
+                return Err(Error::llm(format!(
                     "Add your {} API key in Settings, then run it again.",
                     provider.label()
                 )));
             }
         };
-        let model = cfg.model(provider);
-        if model.is_empty() {
-            return Err(Error::Llm(
-                "Pick a model in Settings: Fetch list shows what the server has.".into(),
-            ));
-        }
         Ok(Self {
             provider,
             api_key,
             base_url: cfg.base_url(provider),
-            model,
+            // Never empty: an empty setting falls back to the default.
+            model: cfg.model(provider),
             system: prompt::system_prompt(cfg.prompt_text(), &cfg.translate_to, &cfg.vocabulary),
             transcript: transcript.to_owned(),
         })
@@ -84,7 +93,11 @@ impl Request {
     /// The provider's own message when it refuses or fails, or a
     /// network error, or an empty reply.
     pub fn run(&self) -> Result<Completion, Error> {
-        let Completion { text, usage } = match self.provider {
+        let Completion {
+            text,
+            usage,
+            truncated,
+        } = match self.provider {
             Provider::Anthropic => anthropic::complete(self)?,
             Provider::Google => google::complete(self)?,
             Provider::OpenAi | Provider::DeepSeek | Provider::Local => {
@@ -93,12 +106,19 @@ impl Request {
         };
         let text = text.trim().to_owned();
         if text.is_empty() {
-            return Err(Error::Llm(
-                "The model returned no text. Run it again, or pick another model in Settings."
-                    .into(),
-            ));
+            return Err(Error::Llm(crate::LlmError::fix_in_settings(
+                "The model returned no text. Run it again, or",
+                "pick another model",
+            )));
         }
-        Ok(Completion { text, usage })
+        if truncated {
+            log::warn!("{}: the result reached the output limit", self.model);
+        }
+        Ok(Completion {
+            text,
+            usage,
+            truncated,
+        })
     }
 }
 

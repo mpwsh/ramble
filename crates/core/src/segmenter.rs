@@ -60,10 +60,13 @@ pub fn best_vad() -> Box<dyn Vad> {
     Box::new(AdaptiveEnergyVad::default())
 }
 
-/// Device rate → 16 kHz mono.
+/// Device rate → 16 kHz mono. Its buffers are reused from one push to
+/// the next, so a recording allocates nothing per callback once warm.
 pub struct To16k {
     inner: Option<FftFixedIn<f32>>,
     pending: Vec<f32>,
+    /// One chunk's output, as the resampler writes it.
+    chunk_out: Vec<Vec<f32>>,
     out: Vec<f32>,
 }
 
@@ -82,32 +85,41 @@ impl To16k {
                     .map_err(|e| Error::Audio(format!("resampler: {e}")))?,
             )
         };
+        let chunk_out = inner
+            .as_ref()
+            .map_or_else(Vec::new, |rs| rs.output_buffer_allocate(true));
         Ok(Self {
             inner,
             pending: Vec::new(),
+            chunk_out,
             out: Vec::new(),
         })
     }
 
-    /// Feeds device-rate samples; returns whatever 16 kHz audio is ready.
-    pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+    /// Feeds device-rate samples; returns whatever 16 kHz audio is ready,
+    /// valid until the next push.
+    pub fn push(&mut self, samples: &[f32]) -> &[f32] {
+        self.out.clear();
         let Some(rs) = self.inner.as_mut() else {
-            return samples.to_vec();
+            self.out.extend_from_slice(samples);
+            return &self.out;
         };
         self.pending.extend_from_slice(samples);
-        self.out.clear();
+        let mut used = 0;
         loop {
             let need = rs.input_frames_next();
-            if self.pending.len() < need {
+            if self.pending.len() - used < need {
                 break;
             }
-            let chunk: Vec<f32> = self.pending.drain(..need).collect();
-            match rs.process(&[chunk], None) {
-                Ok(mut out) => self.out.append(&mut out[0]),
+            let chunk = &self.pending[used..used + need];
+            match rs.process_into_buffer(&[chunk], &mut self.chunk_out, None) {
+                Ok((_, written)) => self.out.extend_from_slice(&self.chunk_out[0][..written]),
                 Err(e) => log::warn!("resampler: {e}"),
             }
+            used += need;
         }
-        mem::take(&mut self.out)
+        self.pending.drain(..used);
+        &self.out
     }
 
     /// Whatever is left at the end of a recording.
@@ -139,7 +151,6 @@ pub struct Segmenter {
     in_speech: bool,
     /// Frames since the VAD last said "speech".
     quiet_frames: u64,
-    heard_speech: bool,
     level: f32,
 }
 
@@ -155,9 +166,14 @@ impl Segmenter {
             prefill_len: 0,
             in_speech: false,
             quiet_frames: 0,
-            heard_speech: false,
             level: 0.0,
         }
+    }
+
+    /// The voice detector, back, for the next recording to reuse (after
+    /// [`Vad::reset`]).
+    pub fn into_vad(self) -> Box<dyn Vad> {
+        self.vad
     }
 
     /// Feeds 16 kHz audio; returns the segments that closed.
@@ -169,10 +185,13 @@ impl Segmenter {
             self.frame.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
             if self.frame.len() == FRAME {
-                let frame = mem::replace(&mut self.frame, Vec::with_capacity(FRAME));
+                // Lent out and given back: no new buffer per frame.
+                let mut frame = mem::take(&mut self.frame);
                 if let Some(seg) = self.on_frame(&frame) {
                     closed.push(seg);
                 }
+                frame.clear();
+                self.frame = frame;
             }
         }
         closed
@@ -189,7 +208,6 @@ impl Segmenter {
         };
         if speech {
             self.quiet_frames = 0;
-            self.heard_speech = true;
             if !self.in_speech {
                 self.in_speech = true;
                 self.current = self.vad.drain_prefill();
@@ -235,11 +253,6 @@ impl Segmenter {
     /// Seconds since speech was last heard (since the start if never).
     pub fn quiet_secs(&self) -> f32 {
         self.quiet_frames as f32 / FRAMES_PER_SEC
-    }
-
-    /// Whether any speech has been heard since the start.
-    pub fn heard_speech(&self) -> bool {
-        self.heard_speech
     }
 
     /// The last frame's loudness for a meter, 0..1 over −60..0 dBFS.
@@ -316,7 +329,6 @@ mod tests {
         // 2 s of tone, plus prefill and hangover.
         assert!((2.0..3.5).contains(&secs), "segment was {secs} s");
         assert!(s.quiet_secs() > 0.5);
-        assert!(s.heard_speech());
     }
 
     #[test]
@@ -342,13 +354,26 @@ mod tests {
         let mut s = segmenter();
         s.push(&tone(3.0, 0.0));
         assert!((s.quiet_secs() - 3.0).abs() < 0.1);
-        assert!(!s.heard_speech());
+    }
+
+    #[test]
+    fn resampling_in_small_pushes_matches_one_big_push() {
+        let input: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.01).sin()).collect();
+        let mut whole = To16k::new(48_000).unwrap();
+        let all_at_once = whole.push(&input).to_vec();
+        let mut pieces = To16k::new(48_000).unwrap();
+        let mut in_pieces = Vec::new();
+        // 10 ms callbacks, as a device sends them.
+        for chunk in input.chunks(480) {
+            in_pieces.extend_from_slice(pieces.push(chunk));
+        }
+        assert_eq!(in_pieces, all_at_once);
     }
 
     #[test]
     fn resamples_48k_to_16k() {
         let mut r = To16k::new(48_000).unwrap();
-        let mut out = r.push(&vec![0.0; 48_000]);
+        let mut out = r.push(&vec![0.0; 48_000]).to_vec();
         out.extend(r.flush());
         let n = out.len() as i64;
         assert!((n - 16_000).abs() < 1200, "got {n} samples");

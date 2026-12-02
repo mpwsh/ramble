@@ -6,7 +6,7 @@
 //! variable is used instead (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
 //! `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -221,6 +221,23 @@ impl HotkeyMode {
     }
 }
 
+/// The shortest silence timeout: anything shorter stops a recording
+/// while you think.
+pub const MIN_SILENCE_STOP_SECS: u32 = 10;
+
+/// The shortcut a new install starts with. On macOS, Control+T: apps
+/// there use Command for their own shortcuts, so Control+T is free. On
+/// Windows and Linux Ctrl+T opens a tab in every browser, and a global
+/// shortcut takes the key from every app, so it is a chord nothing
+/// common uses.
+pub fn default_hotkey() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "ctrl+T"
+    } else {
+        "ctrl+alt+Space"
+    }
+}
+
 /// Languages offered for translation. Free text is accepted too: the
 /// name goes into the prompt as written.
 pub const LANGUAGES: [&str; 8] = [
@@ -236,7 +253,7 @@ pub const LANGUAGES: [&str; 8] = [
 
 /// One provider's key and model, kept apart so switching back and
 /// forth keeps both.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderSettings {
     /// Empty: use the environment variable ([`Provider::key_env`]).
@@ -250,7 +267,7 @@ pub struct ProviderSettings {
 
 /// Everything the app remembers. Fields missing from the file take
 /// their defaults, so old files keep loading as fields are added.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Who writes the result.
@@ -339,7 +356,7 @@ impl Default for Config {
             auto_send: true,
             theme: Theme::System,
             start_in_tray: false,
-            hotkey: "ctrl+T".into(),
+            hotkey: default_hotkey().into(),
             hotkey_mode: HotkeyMode::Toggle,
         }
     }
@@ -359,25 +376,54 @@ impl Config {
         dirs::data_local_dir().map(|d| d.join("ramble").join("ramble.log"))
     }
 
-    /// The saved settings, or the defaults when there are none yet. A
-    /// file that does not parse is kept aside as `config.toml.bad`
-    /// rather than silently overwritten on the next save.
-    pub fn load() -> Self {
-        let Some(path) = Self::path() else {
-            return Self::default();
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        match toml::from_str::<Self>(&text) {
-            Ok(mut cfg) => {
-                cfg.migrate();
-                cfg
+    /// The saved settings, or the defaults when there are none yet. See
+    /// [`Config::load_from`].
+    pub fn load() -> Loaded {
+        match Self::path() {
+            Some(path) => Self::load_from(&path),
+            None => Loaded {
+                config: Self::default(),
+                problem: None,
+            },
+        }
+    }
+
+    /// The settings in `path`. No file is the defaults, with no problem.
+    /// A file that exists but can't be read or doesn't parse is never
+    /// taken for "no settings": it is moved aside to `config.toml.bad`
+    /// before the defaults are used, or, if it can't be moved either,
+    /// [`LoadProblem::Stuck`] says not to save over it.
+    pub fn load_from(path: &Path) -> Loaded {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Loaded {
+                    config: Self::default(),
+                    problem: None,
+                };
             }
             Err(e) => {
-                log::warn!("{}: {e}; starting from defaults", path.display());
-                let _ = std::fs::rename(&path, path.with_extension("toml.bad"));
-                Self::default()
+                log::warn!("{}: can't read it: {e}", path.display());
+                return Loaded {
+                    config: Self::default(),
+                    problem: Some(set_aside(path)),
+                };
+            }
+        };
+        match toml::from_str::<Self>(&text) {
+            Ok(mut config) => {
+                config.migrate();
+                Loaded {
+                    config,
+                    problem: None,
+                }
+            }
+            Err(e) => {
+                log::warn!("{}: {e}", path.display());
+                Loaded {
+                    config: Self::default(),
+                    problem: Some(set_aside(path)),
+                }
             }
         }
     }
@@ -386,7 +432,7 @@ impl Config {
     /// prompt is picked. The old instructions are kept as a prompt of
     /// their own ("My instructions"), on top of the task they were used
     /// with, and picked, so the next result reads as the last one did.
-    pub fn migrate(&mut self) {
+    fn migrate(&mut self) {
         if self.prompts.is_empty() {
             self.prompts = Prompt::builtins();
         }
@@ -438,7 +484,7 @@ impl Config {
         (2..)
             .map(|n| format!("{name} {n}"))
             .find(|candidate| self.prompt_named(candidate).is_none())
-            .unwrap_or_else(|| name.to_owned())
+            .expect("an endless range always has a free name")
     }
 
     /// Writes the settings file, replacing it in one step.
@@ -448,6 +494,15 @@ impl Config {
     /// When the folder or the file cannot be written.
     pub fn save(&self) -> Result<(), Error> {
         let path = Self::path().ok_or_else(|| Error::Config("no config folder".into()))?;
+        self.save_to(&path)
+    }
+
+    /// [`Config::save`], to `path`.
+    ///
+    /// # Errors
+    ///
+    /// When the folder or the file cannot be written.
+    pub fn save_to(&self, path: &Path) -> Result<(), Error> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -455,7 +510,7 @@ impl Config {
         // Write then rename, so a crash mid-write never leaves half a file.
         let tmp = path.with_extension("toml.tmp");
         write_private(&tmp, text.as_bytes())?;
-        std::fs::rename(&tmp, &path)?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
@@ -512,6 +567,40 @@ impl Config {
             provider.default_model().to_owned()
         } else {
             model.to_owned()
+        }
+    }
+}
+
+/// What [`Config::load`] read, and what went wrong with the file.
+#[derive(Debug)]
+pub struct Loaded {
+    /// The settings: the file's, or the defaults.
+    pub config: Config,
+    /// `None` when the file was read, or there was none yet.
+    pub problem: Option<LoadProblem>,
+}
+
+/// The settings file was there but could not be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadProblem {
+    /// It was moved here (`config.toml.bad`), and the defaults are in use.
+    SetAside(PathBuf),
+    /// It could not be moved aside either. Saving now would overwrite
+    /// it, so nothing should be saved until the next start.
+    Stuck(PathBuf),
+}
+
+/// Moves an unusable settings file out of the way of the next save.
+fn set_aside(path: &Path) -> LoadProblem {
+    let bad = path.with_extension("toml.bad");
+    match std::fs::rename(path, &bad) {
+        Ok(()) => {
+            log::warn!("kept it as {}; starting from defaults", bad.display());
+            LoadProblem::SetAside(bad)
+        }
+        Err(e) => {
+            log::warn!("can't move it aside ({e}); not saving over it");
+            LoadProblem::Stuck(path.to_path_buf())
         }
     }
 }
@@ -640,6 +729,70 @@ mod tests {
         assert_eq!(cfg.prompt, "Summary");
         assert_eq!(cfg.unused_prompt_name("Summary"), "Summary 2");
         assert_eq!(cfg.unused_prompt_name("New prompt"), "New prompt");
+    }
+
+    /// A fresh folder under the system's temp folder.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ramble-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn no_file_is_the_defaults_and_no_problem() {
+        let dir = scratch("none");
+        let loaded = Config::load_from(&dir.join("config.toml"));
+        assert_eq!(loaded.problem, None);
+        assert_eq!(loaded.config.prompt, "Summary");
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_kept_aside() {
+        let dir = scratch("parse");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "provider = [not toml").unwrap();
+        let loaded = Config::load_from(&path);
+        let bad = dir.join("config.toml.bad");
+        assert_eq!(loaded.problem, Some(LoadProblem::SetAside(bad.clone())));
+        assert!(!path.exists(), "the next save must not land on it");
+        assert_eq!(
+            std::fs::read_to_string(bad).unwrap(),
+            "provider = [not toml"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_text_is_kept_aside_not_overwritten() {
+        let dir = scratch("bytes");
+        let path = dir.join("config.toml");
+        let original = b"[google]\napi_key = \"AIza-real\"\n# caf\xe9\n";
+        std::fs::write(&path, original).unwrap();
+        let loaded = Config::load_from(&path);
+        assert!(
+            matches!(loaded.problem, Some(LoadProblem::SetAside(_))),
+            "problem was {:?}",
+            loaded.problem
+        );
+        // What used to happen next: a save over the old file.
+        loaded.config.save_to(&path).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("config.toml.bad")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn the_default_shortcut_leaves_browser_tabs_alone_off_macos() {
+        let default = default_hotkey();
+        if cfg!(target_os = "macos") {
+            assert_eq!(default, "ctrl+T");
+        } else {
+            assert!(
+                default.matches('+').count() >= 2,
+                "{default} needs two modifiers"
+            );
+        }
     }
 
     #[test]

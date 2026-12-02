@@ -35,6 +35,8 @@ open = "5.4"
 # One Ramble at a time: a second launch asks the first to show itself
 # (a named pipe on Windows, a local socket elsewhere), as baucord does.
 interprocess = "2.4"
+# Where the socket file goes on Linux and macOS: a per-user folder.
+dirs = "6"
 # Updates from GitHub Releases (update.rs), as baucord's updater:
 # the release's JSON, the download, its SHA-256, the zip (deflate only,
 # all a release zip uses), and replacing the running binary.
@@ -46,6 +48,7 @@ self-replace = "1.5"
 # Linux's release is a tar.gz.
 flate2 = "1.1"
 tar = "0.4"
+minisign-verify = "0.3.0"
 
 [features]
 default = ["skia"]

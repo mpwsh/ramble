@@ -6,16 +6,28 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::http::{agent, net_err, read_json};
+use super::http::{Refusal, agent, env_base, net_err, read_reply};
+use super::request::MAX_OUTPUT_TOKENS;
 use super::{Completion, Request, Usage};
 use crate::Error;
 use crate::config::Provider;
 
+/// Where a service's server is.
+enum Base {
+    /// A public API: `env` overrides `default` (a proxy, or a test server).
+    Public {
+        env: &'static str,
+        default: &'static str,
+    },
+    /// A server on this computer, at the address in the settings, which
+    /// always has one ([`Provider::default_base_url`]).
+    Local,
+}
+
 /// What differs between the services that speak this format.
 pub(super) struct Service {
     name: &'static str,
-    default_base: &'static str,
-    base_env: &'static str,
+    base: Base,
     /// Field names and values that keep the answer quick: summaries
     /// need no long reasoning.
     extras: fn() -> Value,
@@ -24,45 +36,42 @@ pub(super) struct Service {
     /// How long a summary may take. A local model on the CPU may also
     /// have to load first.
     timeout: Duration,
-    /// Whether this is a server on this computer: any model it lists is
-    /// fair game, and "unreachable" means it is not running.
-    local: bool,
 }
 
 const OPENAI: Service = Service {
     name: "OpenAI",
-    default_base: "https://api.openai.com/v1",
-    base_env: "OPENAI_BASE_URL",
+    base: Base::Public {
+        env: "OPENAI_BASE_URL",
+        default: "https://api.openai.com/v1",
+    },
     // Current models take `max_completion_tokens`; GPT-6 Luna and Sol
     // skip reasoning with "none". Models that refuse it are retried
     // without it.
-    extras: || json!({ "max_completion_tokens": 8192, "reasoning_effort": "none" }),
+    extras: || json!({ "max_completion_tokens": MAX_OUTPUT_TOKENS, "reasoning_effort": "none" }),
     refusable: "reasoning_effort",
     timeout: Duration::from_secs(180),
-    local: false,
 };
 
 const DEEPSEEK: Service = Service {
     name: "DeepSeek",
-    default_base: "https://api.deepseek.com",
-    base_env: "DEEPSEEK_BASE_URL",
+    base: Base::Public {
+        env: "DEEPSEEK_BASE_URL",
+        default: "https://api.deepseek.com",
+    },
     // Thinking is on by default and only slows a summary down.
-    extras: || json!({ "max_tokens": 8192, "thinking": { "type": "disabled" } }),
+    extras: || json!({ "max_tokens": MAX_OUTPUT_TOKENS, "thinking": { "type": "disabled" } }),
     refusable: "thinking",
     timeout: Duration::from_secs(180),
-    local: false,
 };
 
 const LOCAL: Service = Service {
     name: "The local server",
-    default_base: "http://localhost:11434/v1",
-    base_env: "RAMBLE_LOCAL_BASE_URL",
+    base: Base::Local,
     // Ollama and llama.cpp take "none" to skip thinking (Qwen3.5 thinks
     // by default); `max_tokens` is the field every local server reads.
-    extras: || json!({ "max_tokens": 8192, "reasoning_effort": "none" }),
+    extras: || json!({ "max_tokens": MAX_OUTPUT_TOKENS, "reasoning_effort": "none" }),
     refusable: "reasoning_effort",
     timeout: Duration::from_secs(600),
-    local: true,
 };
 
 pub(super) fn service(provider: Provider) -> &'static Service {
@@ -74,27 +83,37 @@ pub(super) fn service(provider: Provider) -> &'static Service {
 }
 
 impl Service {
-    /// `configured` when set (a local server's address), else the env
-    /// override (a proxy, or a test server), else the default.
-    fn base(&self, configured: &str) -> String {
-        if !configured.is_empty() {
-            return configured.trim_end_matches('/').to_owned();
-        }
-        std::env::var(self.base_env)
-            .ok()
-            .map(|b| b.trim_end_matches('/').to_owned())
-            .filter(|b| !b.is_empty())
-            .unwrap_or_else(|| self.default_base.to_owned())
+    /// Whether this is a server on this computer: any model it lists is
+    /// fair game, and "unreachable" means it is not running.
+    fn is_local(&self) -> bool {
+        matches!(self.base, Base::Local)
     }
 
-    /// Could not connect: for a local server that means it is not running.
-    fn unreachable(&self, base: &str, e: ureq::Error) -> Error {
-        if !self.local {
+    /// The server to call: the configured one for a local server, else
+    /// the public API (or its override).
+    fn base(&self, configured: &str) -> String {
+        match self.base {
+            Base::Public { env, default } => env_base(env, default),
+            Base::Local => configured.trim_end_matches('/').to_owned(),
+        }
+    }
+
+    /// Could not connect: for a local server that means it is not
+    /// running, or, after a long wait, that the model is too slow.
+    fn unreachable(&self, base: &str, e: &ureq::Error) -> Error {
+        if !self.is_local() {
             return net_err(self.name, e);
         }
         log::warn!("{base}: {e}");
-        Error::Llm(format!(
-            "Nothing answered at {base}. Start Ollama or LM Studio, or check the server in Settings."
+        if matches!(e, ureq::Error::Timeout(_)) {
+            return Error::Llm(crate::LlmError::fix_in_settings(
+                "The local model took too long to answer. Run it again, or",
+                "pick a smaller model",
+            ));
+        }
+        Error::Llm(crate::LlmError::fix_in_settings(
+            format!("Nothing answered at {base}. Start Ollama or LM Studio, or"),
+            "check the server",
         ))
     }
 }
@@ -113,18 +132,25 @@ pub(super) fn complete(svc: &Service, req: &Request) -> Result<Completion, Error
 }
 
 pub(super) fn complete_at(svc: &Service, base: &str, req: &Request) -> Result<Completion, Error> {
-    match send(svc, base, req, true) {
+    match send(svc, base, req, true)? {
+        Ok(done) => Ok(done),
         // An older or bigger model that does not take the speed-up:
         // ask again with the plain request.
-        Err(Error::Llm(msg)) if msg.contains(svc.refusable) => {
+        Err(refusal) if refusal.status == 400 && refusal.is_about(svc.refusable) => {
             log::info!("{}: retrying without {}", svc.name, svc.refusable);
-            send(svc, base, req, false)
+            send(svc, base, req, false)?.map_err(|r| r.into_error(svc.name))
         }
-        other => other,
+        Err(refusal) => Err(refusal.into_error(svc.name)),
     }
 }
 
-fn send(svc: &Service, base: &str, req: &Request, extras: bool) -> Result<Completion, Error> {
+/// One attempt: `Ok(Err(refusal))` when the API said no.
+fn send(
+    svc: &Service,
+    base: &str,
+    req: &Request,
+    extras: bool,
+) -> Result<Result<Completion, Refusal>, Error> {
     let mut body = json!({
         "model": req.model,
         "messages": [
@@ -145,12 +171,12 @@ fn send(svc: &Service, base: &str, req: &Request, extras: bool) -> Result<Comple
         &req.api_key,
     )
     .send_json(&body)
-    .map_err(|e| svc.unreachable(base, e))?;
-    let json = read_json(resp, svc.name)?;
-    Ok(Completion {
-        text: text_of(&json),
+    .map_err(|e| svc.unreachable(base, &e))?;
+    Ok(read_reply(resp, svc.name)?.map(|json| Completion {
+        text: text_of(&json, svc.is_local()),
         usage: usage_of(&json),
-    })
+        truncated: json.pointer("/choices/0/finish_reason") == Some(&json!("length")),
+    }))
 }
 
 /// `usage.prompt_tokens` / `completion_tokens` (reasoning included).
@@ -162,17 +188,30 @@ fn usage_of(json: &Value) -> Option<Usage> {
 }
 
 /// The first choice's message text. A model that thinks out loud in
-/// spite of being asked not to wraps it in `<think>…</think>`, which is
-/// dropped.
-fn text_of(json: &Value) -> String {
+/// spite of being asked not to puts it first, in `<think>…</think>`,
+/// which is dropped. A local server's chat template may leave out the
+/// opening tag; anywhere else, a `</think>` with no `<think>` before it
+/// is part of the answer.
+fn text_of(json: &Value, local: bool) -> String {
     let text = json
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    match text.rsplit_once("</think>") {
-        Some((_, answer)) => answer.to_owned(),
-        None => text.to_owned(),
+    let start = text.trim_start();
+    if let Some(rest) = start.strip_prefix("<think>") {
+        return match rest.split_once("</think>") {
+            Some((_, answer)) => answer.to_owned(),
+            // Thinking that never ended: nothing after it to keep.
+            None => String::new(),
+        };
     }
+    if local
+        && let Some((thinking, answer)) = text.split_once("</think>")
+        && !thinking.contains("<think>")
+    {
+        return answer.to_owned();
+    }
+    text.to_owned()
 }
 
 pub(super) fn list_models(
@@ -193,9 +232,9 @@ pub(super) fn list_models_at(
         api_key,
     )
     .call()
-    .map_err(|e| svc.unreachable(base, e))?;
-    let json = read_json(resp, svc.name)?;
-    Ok(chat_models(&json, svc.local))
+    .map_err(|e| svc.unreachable(base, &e))?;
+    let json = read_reply(resp, svc.name)?.map_err(|r| r.into_error(svc.name))?;
+    Ok(chat_models(&json, svc.is_local()))
 }
 
 /// The ids that can write a summary, newest first. OpenAI lists its
@@ -288,6 +327,27 @@ mod tests {
         let json = json!({ "choices": [{ "message": {
             "content": "<think>The user wants a summary.</think>\n\nListo."
         }}]});
-        assert_eq!(text_of(&json).trim(), "Listo.");
+        assert_eq!(text_of(&json, false).trim(), "Listo.");
+    }
+
+    #[test]
+    fn a_closing_think_tag_inside_the_answer_is_kept() {
+        let content = "Use <think> and </think> to mark it, then close the tag.";
+        let json = json!({ "choices": [{ "message": { "content": content }}]});
+        assert_eq!(text_of(&json, false), content);
+        assert_eq!(text_of(&json, true), content);
+    }
+
+    #[test]
+    fn a_local_model_may_leave_out_the_opening_tag() {
+        let json = json!({ "choices": [{ "message": {
+            "content": "Thinking about it.</think>\nListo."
+        }}]});
+        assert_eq!(text_of(&json, true).trim(), "Listo.");
+        assert_eq!(
+            text_of(&json, false),
+            "Thinking about it.</think>\nListo.",
+            "a public API's answer is kept whole"
+        );
     }
 }

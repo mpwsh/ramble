@@ -77,7 +77,14 @@ fn find_device(name: &str) -> Result<cpal::Device, Error> {
 }
 
 /// Opens the microphone named `device` ("" = system default) and starts
-/// sending audio.
+/// sending audio. Each callback's samples cross to the caller as their
+/// own `Vec`: that one allocation per callback is the price of the
+/// channel.
+///
+/// # Errors
+///
+/// When there is no microphone, or it can't be opened: the message says
+/// what to do (allow it, free it, pick another one).
 pub fn start(device: &str) -> Result<Capture, Error> {
     let device_wanted = device.to_owned();
     // ~10 s of 10 ms callbacks: room for the pipeline to fall behind
