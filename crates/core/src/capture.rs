@@ -53,6 +53,15 @@ pub fn input_device_names() -> Vec<String> {
         .collect()
 }
 
+/// The name of the microphone "System default" means right now.
+pub fn default_input_name() -> Option<String> {
+    cpal::default_host()
+        .default_input_device()?
+        .description()
+        .ok()
+        .map(|d| d.name().to_owned())
+}
+
 fn find_device(name: &str) -> Result<cpal::Device, Error> {
     let host = cpal::default_host();
     if !name.is_empty() {

@@ -116,7 +116,12 @@ translation and at keeping your terms exactly as you said them.
 - **Pause** closes the mic and finishes transcribing. The transcript is
   then yours to edit: delete the noise, fix a word, and resume. New
   words go at the end.
-- **Stop** (the square button) ends the recording.
+- **Stop** (the square button, beside it) ends the recording. It's
+  always there, and usable during a recording.
+- Beside them: what's happening, and the mic on the right (a red dot
+  while it records, *Mic off* while paused). Under that, the time
+  recorded and when silence will stop it; before a recording, the
+  shortcut.
 - **Silence**: after 10 seconds without speech, recording stops by
   itself (Settings → Recording).
 - **Send the transcript automatically** (Settings → General, on by
@@ -125,14 +130,15 @@ translation and at keeping your terms exactly as you said them.
   sends. With *Copy the result automatically*, just below it, on as
   well, you talk, stop and paste.
 - **Send**, beside *Language*, sends the transcript as it
-  stands in the window. To get something else from the same words, pick
+  stands in the window, once recording is paused or stopped. To get something else from the same words, pick
   another prompt and press Send again.
 - **Prompt** and **Language**, between the transcript and the result:
   the prompt says what to make of what you said (see below), and the
-  language keeps the one you spoke or translates.
+  language keeps the one you spoke or translates. **Edit**, beside
+  *Prompt*, opens the picked prompt in Settings, ready to change.
 - **Copy**: the clipboard icon at the top right of *Transcript* and
   *Result* copies that box.
-- **Model**, beside *Result* in its header: picks who writes the next
+- **Model**, at the top of the result box: picks who writes the next
   result. It lists each service you have a key for, at the model chosen
   in Settings, and every model on your local server while it is running
   (Ramble looks for it at startup, after you save settings, and every
@@ -140,7 +146,8 @@ translation and at keeping your terms exactly as you said them.
 - **Tokens**, in the line under the result: what the last result took,
   as the service counted them, and the total for every result since
   Ramble started (it starts at zero each time).
-- **Settings** has four tabs: General, Recording, Prompts and Models.
+- **Settings**, the gear at the top right (in the title bar on macOS and
+  Windows), has four tabs: General, Recording, Prompts and Models.
   **Theme** (General) is Light, Dark or *Same as the system*.
 - Closing the window hides Ramble in the tray. Quit is in the tray menu.
 
@@ -268,6 +275,12 @@ cargo run --release -p ramble-core --example transcribe_wav -- talk.wav
   app.
 - Linux: the tray icon needs a D-Bus session (StatusNotifier). Without
   one, Ramble runs with its window only.
+- Title bar: Ramble draws its own on macOS and Windows, "Ramble" in the
+  middle and Settings on the right. On macOS the system's buttons stay
+  on the left; on Windows the window has no system frame, and Ramble
+  draws minimize, maximize and close itself, with Windows 11's shadow
+  and rounded corners kept. Linux keeps the system's title bar
+  (`RAMBLE_OWN_TITLEBAR=1` draws the Windows one instead).
 - Logs: each run writes `ramble.log`, and keeps the previous run's as
   `ramble.old.log`. They're in `%LOCALAPPDATA%\ramble` on Windows,
   `~/Library/Application Support/ramble` on macOS and

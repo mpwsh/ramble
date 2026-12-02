@@ -1,11 +1,33 @@
-//! macOS: the system title bar goes transparent and its title hidden,
-//! with the window's content drawn underneath. The close, minimize
-//! and zoom buttons stay where they always are, over the app's own
-//! `TitleBar` strip. Elsewhere the system title bar is kept.
+//! The window's title bar, per platform:
+//!
+//! - macOS: the system title bar goes transparent and its title hidden,
+//!   with the window's content drawn underneath. The close, minimize and
+//!   zoom buttons stay where they always are, over the app's own
+//!   `TitleBar` strip.
+//! - Windows: no system frame at all. The app's `TitleBar` draws the
+//!   title in the middle and its own minimize, maximize and close
+//!   buttons on the right, as on the Mac; the window keeps Windows 11's
+//!   shadow and rounded corners. A frameless window has no resize edges
+//!   of its own, so the app's edges hand a press to the system's resize
+//!   ([`resize`]).
+//! - Linux: the system title bar. `RAMBLE_OWN_TITLEBAR=1` draws the
+//!   Windows one instead (for trying it out).
 
-/// Sets that up; true when the app must draw its own title strip.
+/// Who draws the title bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame {
+    /// The system, all of it.
+    System,
+    /// The system's buttons on the left, the app's strip under them.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MacOverlay,
+    /// The app: title, buttons, edges.
+    Own,
+}
+
+/// Sets the window up for its title bar, before it is made.
 #[cfg(target_os = "macos")]
-pub fn hide_system_titlebar() -> bool {
+pub fn setup() -> Frame {
     use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
     let selected = slint::BackendSelector::new()
         .with_winit_window_attributes_hook(|attributes| {
@@ -16,17 +38,44 @@ pub fn hide_system_titlebar() -> bool {
         })
         .select();
     match selected {
-        Ok(()) => true,
+        Ok(()) => Frame::MacOverlay,
         Err(e) => {
             log::warn!("keeping the system title bar: {e}");
-            false
+            Frame::System
         }
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn hide_system_titlebar() -> bool {
-    false
+#[cfg(target_os = "windows")]
+pub fn setup() -> Frame {
+    use slint::winit_030::winit::platform::windows::{
+        CornerPreference, WindowAttributesExtWindows,
+    };
+    let selected = slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(|attributes| {
+            attributes
+                .with_decorations(false)
+                // Without these, a frameless window is a flat rectangle.
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round)
+        })
+        .select();
+    match selected {
+        Ok(()) => Frame::Own,
+        Err(e) => {
+            log::warn!("keeping the system title bar: {e}");
+            Frame::System
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn setup() -> Frame {
+    if std::env::var_os("RAMBLE_OWN_TITLEBAR").is_some() {
+        Frame::Own
+    } else {
+        Frame::System
+    }
 }
 
 /// Moves the window with the mouse, as dragging a title bar does.
@@ -55,4 +104,38 @@ pub fn set_theme(window: &slint::Window, theme: ramble_core::Theme) {
 /// Double-click on a title bar: zoom, or back.
 pub fn zoom(window: &slint::Window) {
     window.set_maximized(!window.is_maximized());
+}
+
+/// Minimizes the window, as the title bar's button does.
+pub fn minimize(window: &slint::Window) {
+    window.set_minimized(true);
+}
+
+/// Closes the window as the system's close button would: the app's
+/// close handler decides (hide to the tray, or quit).
+pub fn close(window: &slint::Window) {
+    window.dispatch_event(slint::platform::WindowEvent::CloseRequested);
+}
+
+/// Hands a press on one of the app's window edges to the system's
+/// resize: `edge` is "n", "ne", "e", "se", "s", "sw", "w" or "nw".
+pub fn resize(window: &slint::Window, edge: &str) {
+    use slint::winit_030::WinitWindowAccessor;
+    use slint::winit_030::winit::window::ResizeDirection as D;
+    let direction = match edge {
+        "n" => D::North,
+        "ne" => D::NorthEast,
+        "e" => D::East,
+        "se" => D::SouthEast,
+        "s" => D::South,
+        "sw" => D::SouthWest,
+        "w" => D::West,
+        "nw" => D::NorthWest,
+        _ => return,
+    };
+    window.with_winit_window(|w| {
+        if let Err(e) = w.drag_resize_window(direction) {
+            log::debug!("window resize: {e}");
+        }
+    });
 }

@@ -4250,7 +4250,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "ramble"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "arboard",
  "env_logger 0.11.12",
@@ -4274,7 +4274,7 @@ dependencies = [
 
 [[package]]
 name = "ramble-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "cpal",
  "crossbeam-channel",

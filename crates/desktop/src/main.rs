@@ -48,9 +48,10 @@ fn main() {
     .init();
 
     // Before the first window exists: the title bar is set at creation.
-    let custom_titlebar = titlebar::hide_system_titlebar();
+    let frame = titlebar::setup();
     let ui = MainWindow::new().expect("create the window");
-    ui.set_custom_titlebar(custom_titlebar);
+    ui.set_custom_titlebar(frame != titlebar::Frame::System);
+    ui.set_own_controls(frame == titlebar::Frame::Own);
     let cfg = Config::load();
 
     let sink: ramble_core::Sink = Arc::new(|event: Event| {
@@ -85,6 +86,7 @@ fn main() {
         local_timer: slint::Timer::default(),
         update: None,
         update_timer: slint::Timer::default(),
+        status_later: slint::Timer::default(),
     };
     APP.with(|slot| *slot.borrow_mut() = Some(app));
 
@@ -125,6 +127,7 @@ fn main() {
             app.show_speech_model();
         });
     });
+    ui.on_edit_prompt(|| with_app(App::edit_prompt));
     ui.on_prompt_edit_selected(|i| with_app(move |app| app.show_prompt_editor(i)));
     ui.on_prompt_edited(|| with_app(App::prompt_edited));
     ui.on_prompt_add(|| with_app(App::prompt_add));
@@ -142,6 +145,9 @@ fn main() {
     });
     ui.on_drag_window(|| with_app(|app| titlebar::drag(app.ui.window())));
     ui.on_zoom_window(|| with_app(|app| titlebar::zoom(app.ui.window())));
+    ui.on_minimize_window(|| with_app(|app| titlebar::minimize(app.ui.window())));
+    ui.on_close_window(|| with_app(|app| titlebar::close(app.ui.window())));
+    ui.on_resize_window(|edge| with_app(move |app| titlebar::resize(app.ui.window(), &edge)));
     ui.on_save_settings(|| with_app(App::save_settings));
     ui.on_revert_settings(|| with_app(App::revert_settings));
     ui.on_shortcut_capture_started(|| with_app(App::suspend_hotkey));
@@ -244,7 +250,10 @@ fn main() {
 // ── Shared state ───────────────────────────────────────────────────────
 
 /// The status line at rest.
-const IDLE: &str = "Press the button and start talking";
+const IDLE: &str = "Ready to record";
+
+/// How long a passing status waits before it shows (`set_status_soon`).
+const STATUS_DELAY: Duration = Duration::from_millis(300);
 /// The status line while the speech model loads at startup.
 const LOADING: &str = "Loading the speech model…";
 /// A hold shorter than this was a slip, not a recording.
@@ -332,6 +341,9 @@ struct App {
     update: Option<update::Release>,
     /// Shows the update's download progress.
     update_timer: slint::Timer,
+    /// Holds back a passing status ("Starting…") for a moment, so a quick
+    /// start or pause doesn't flash it.
+    status_later: slint::Timer,
 }
 
 /// How often the local server is looked for. A refused connection to
@@ -400,6 +412,7 @@ impl App {
                 with_app(App::check_local);
             });
         self.refresh_devices();
+        self.show_mic();
         self.fill_settings_page();
         self.set_phase(State::Idle);
         if models::parakeet_ready() {
@@ -467,7 +480,7 @@ impl App {
                 self.ui.set_usage("".into());
                 self.recorded = Duration::ZERO;
                 self.send_after_stop = false;
-                self.set_status("Starting…");
+                self.set_status_soon("Starting…");
                 self.engine.start(self.cfg.clone());
             }
             State::Listening => self.engine.pause(),
@@ -489,11 +502,14 @@ impl App {
     fn send(&mut self) {
         match self.phase {
             State::Idle => self.summarize(),
-            State::Listening | State::Paused => {
+            // Paused: the session ends, then what it heard is sent.
+            State::Paused => {
                 self.send_after_stop = true;
                 self.engine.stop();
             }
-            State::Preparing | State::Finishing | State::Summarizing => {}
+            // Not while the mic is open: pause or stop first. (The button
+            // is off then too; this covers any other way in.)
+            State::Listening | State::Preparing | State::Finishing | State::Summarizing => {}
         }
     }
 
@@ -539,13 +555,42 @@ impl App {
     }
 
     fn set_status(&self, text: &str) {
+        self.status_later.stop();
         self.ui.set_status(text.into());
         self.ui.set_status_is_error(false);
     }
 
+    /// A status for something under way ("Starting…", "Transcribing the
+    /// last words…"): shown only if it is still the news after a moment.
+    /// Starting and pausing are often quicker than that, and the line
+    /// would flash.
+    fn set_status_soon(&self, text: &str) {
+        let ui = self.ui.as_weak();
+        let text = SharedString::from(text);
+        self.status_later
+            .start(slint::TimerMode::SingleShot, STATUS_DELAY, move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.set_status(text.clone());
+                    ui.set_status_is_error(false);
+                }
+            });
+    }
+
     fn show_error(&self, text: &str) {
+        self.status_later.stop();
         self.ui.set_status(text.into());
         self.ui.set_status_is_error(true);
+    }
+
+    /// The mic the next recording uses, for the indicator: the one picked
+    /// in Settings, or what "System default" is right now.
+    fn show_mic(&self) {
+        let name = if self.cfg.input_device.is_empty() {
+            capture::default_input_name().unwrap_or_else(|| "System default".into())
+        } else {
+            self.cfg.input_device.clone()
+        };
+        self.ui.set_mic_name(name.into());
     }
 
     fn set_phase(&mut self, state: State) {
@@ -554,6 +599,15 @@ impl App {
             self.recorded += since.elapsed();
         }
         self.phase = state;
+        // The news line changes in the same frame as the state, never a
+        // frame after it (the engine's own line arrives as a second
+        // event, and "Listening" would sit beside "Mic off" meanwhile).
+        match state {
+            State::Listening => self.set_status("Listening"),
+            State::Finishing => self.set_status("Finishing…"),
+            State::Paused => self.set_status("Paused"),
+            State::Idle | State::Preparing | State::Summarizing => {}
+        }
         self.ui.set_phase(match state {
             State::Idle => Phase::Idle,
             State::Preparing => Phase::Preparing,
@@ -601,11 +655,13 @@ impl App {
         let live = self.listening_since.map_or(Duration::ZERO, |s| s.elapsed());
         self.ui
             .set_duration(mmss((self.recorded + live).as_secs() as u32).into());
+        // After the time, on the same line: "00:42 · stops in 0:08
+        // without speech".
         let countdown = if self.phase == State::Paused {
-            "Mic off".to_owned()
+            "paused".to_owned()
         } else {
             let left = self.stop_after_secs.saturating_sub(self.quiet_secs);
-            format!("Stops in {} without speech", mmss(left))
+            format!("stops in {} without speech", mmss(left))
         };
         self.ui.set_countdown(countdown.into());
     }
@@ -613,7 +669,12 @@ impl App {
     fn on_event(&mut self, event: Event) {
         match event {
             Event::State(s) => self.set_phase(s),
+            // Starting is often quicker than the eye: its steps wait.
+            Event::Status(s) if self.phase == State::Preparing && s.ends_with('…') => {
+                self.set_status_soon(&s);
+            }
             Event::Status(s) => self.set_status(&s),
+            Event::Mic(name) => self.ui.set_mic_name(name.into()),
             Event::Level(l) => self.ui.set_level(l),
             Event::Quiet { secs, stop_at } => {
                 self.quiet_secs = secs;
@@ -1020,6 +1081,7 @@ impl App {
         let hotkey_changed =
             self.draft.hotkey != self.cfg.hotkey || self.draft.hotkey_mode != self.cfg.hotkey_mode;
         self.cfg = self.draft.clone();
+        self.show_mic();
         match self.cfg.save() {
             Ok(()) => {
                 let path = Config::path()
@@ -1166,6 +1228,24 @@ impl App {
     }
 
     // ── Settings → Prompts ──
+
+    /// "Edit" beside the Prompt picker: Settings → Prompts, with the
+    /// picked prompt open. Unsaved edits on the page stay; the prompt is
+    /// found in them by name.
+    fn edit_prompt(&mut self) {
+        self.ui.set_settings_tab(2);
+        self.ui.set_settings_open(true);
+        self.read_settings_page();
+        self.refresh_devices();
+        self.show_speech_model();
+        let i = self
+            .draft
+            .prompts
+            .iter()
+            .position(|p| p.name == self.cfg.prompt)
+            .unwrap_or(0);
+        self.show_prompt_editor(i as i32);
+    }
 
     /// The prompt list on the settings page, from the draft.
     fn show_prompt_list(&self) {

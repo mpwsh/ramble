@@ -64,6 +64,8 @@ pub enum Event {
     State(State),
     /// A line for the status bar.
     Status(String),
+    /// The microphone a recording opened, by the name the OS gives it.
+    Mic(String),
     /// Mic level 0..1, about ten times a second while listening.
     Level(f32),
     /// Seconds without speech, once a second while listening.
@@ -428,10 +430,8 @@ impl Controller {
         self.emit(Event::State(State::Preparing));
         match self.prepare(&cfg) {
             Ok(live) => {
-                self.emit(Event::Status(format!(
-                    "Listening on {}",
-                    live.capture.device_name
-                )));
+                self.emit(Event::Mic(live.capture.device_name.clone()));
+                self.emit(Event::Status("Listening".into()));
                 self.emit(Event::State(State::Listening));
                 Some(Session {
                     stop_after_secs: cfg.silence_stop_secs.max(5),
@@ -477,7 +477,7 @@ impl Controller {
             Err(e) => {
                 log::warn!("model download: {e:?}");
                 self.emit(Event::ModelError(e.to_string()));
-                self.emit(Event::Status("Press the button and start talking".into()));
+                self.emit(Event::Status("Ready to record".into()));
             }
         }
         self.emit(Event::State(State::Idle));
@@ -574,7 +574,7 @@ impl Controller {
         self.emit(Event::State(State::Finishing));
         self.emit(Event::Level(0.0));
         self.close_mic(live);
-        self.emit(Event::Status("Transcribing the last words…".into()));
+        self.emit(Event::Status("Finishing…".into()));
         self.flush();
         self.emit(Event::Status("Paused".into()));
         self.emit(Event::State(State::Paused));
@@ -584,10 +584,8 @@ impl Controller {
     fn resume(&self, s: &mut Session) -> bool {
         match open_mic(&s.cfg) {
             Ok(live) => {
-                self.emit(Event::Status(format!(
-                    "Listening on {}",
-                    live.capture.device_name
-                )));
+                self.emit(Event::Mic(live.capture.device_name.clone()));
+                self.emit(Event::Status("Listening".into()));
                 s.live = Some(live);
                 self.emit(Event::State(State::Listening));
                 true
@@ -605,7 +603,7 @@ impl Controller {
             self.emit(Event::State(State::Finishing));
             self.emit(Event::Level(0.0));
             self.close_mic(live);
-            self.emit(Event::Status("Transcribing the last words…".into()));
+            self.emit(Event::Status("Finishing…".into()));
         }
         let heard_speech = self.flush() > 0;
         match reason {
