@@ -4,6 +4,8 @@
 #   OUT_DIR/Ramble.app                     the app
 #   OUT_DIR/ramble-v<version>-macos.dmg    the download: the app and an
 #                                          Applications shortcut
+#   OUT_DIR/ramble-v<version>-macos.zip    the app alone, for the updater
+#                                          (an app can't install a dmg)
 #
 # Usage: packaging/macos/package.sh VERSION BINARY [BINARY2] OUT_DIR
 #
@@ -117,6 +119,12 @@ fi
 
 rm -rf "$OUT_DIR/Ramble.app"
 ditto "$APP" "$OUT_DIR/Ramble.app"
+
+# ── The updater's zip ─────────────────────────────────────────────────
+# The app as signed (and stapled): the updater swaps it in whole.
+if [ "${NO_DMG:-}" != 1 ]; then
+  zip_app "$OUT_DIR/ramble-v$VERSION-macos.zip"
+fi
 
 # ── The disk image ────────────────────────────────────────────────────
 if [ "${NO_DMG:-}" != 1 ]; then

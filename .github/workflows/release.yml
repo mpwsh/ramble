@@ -6,6 +6,7 @@
 #   ramble-v<version>-windows-amd64.zip     ramble.exe, DirectML.dll
 #   ramble-v<version>-windows-arm64.zip     the same, software renderer
 #   ramble-v<version>-macos.dmg             Ramble.app, Apple silicon
+#   ramble-v<version>-macos.zip             the same app, for the updater
 #   ramble-v<version>-linux-amd64.tar.gz    ramble, .desktop entry, icon
 #   ramble-v<version>-linux-arm64.tar.gz
 #   SHA256SUMS
@@ -282,7 +283,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: macos-dmg
-          path: out/ramble-v${{ needs.version.outputs.version }}-macos.dmg
+          path: |
+            out/ramble-v${{ needs.version.outputs.version }}-macos.dmg
+            out/ramble-v${{ needs.version.outputs.version }}-macos.zip
           if-no-files-found: error
 
       - name: Delete the keychain and the key

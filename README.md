@@ -38,6 +38,19 @@ Ramble asks for the microphone the first time you record.
 PipeWire's ALSA plugin) and fontconfig; the tray icon needs a D-Bus
 session.
 
+**Updates**: each time Ramble opens, it asks GitHub for the latest
+release, once. When there's a newer one, a bar at the top offers it:
+*Update and restart* downloads it, checks it against the release's
+`SHA256SUMS`, puts it in place of the running app and starts it again
+(not during a recording). *Not now* hides the bar until the next start.
+Ramble updates itself where it is, so its folder must be writable: put
+it in your home folder rather than `Program Files`. If an update fails,
+the bar links to the download page. Set `RAMBLE_NO_UPDATE_CHECK=1` to
+turn the check off.
+
+**One copy at a time**: opening Ramble while it runs, from the tray
+or not, brings up the running one instead of starting another.
+
 ## Set up
 
 Open Settings with the cogwheel.
@@ -94,8 +107,10 @@ translation and at keeping your terms exactly as you said them.
   pause.
 - **Shortcut**: Ctrl + T by default. To change it, click the shortcut
   field in Settings and press a key or a combination (F-keys work on
-  their own). *Press to start or pause* (the default) works like the big
-  button. *Hold to record* records while the shortcut is held and stops
+  their own). *Toggle start / pause* (the default) works like the big
+  button. *Toggle start / stop* starts on one press and stops on the
+  next, which sends the transcript when sending is automatic. *Hold to
+  record* records while the shortcut is held and stops
   when you let go; a tap shorter than 0.4 s records nothing and keeps
   the previous note.
 - **Pause** closes the mic and finishes transcribing. The transcript is
@@ -109,21 +124,22 @@ translation and at keeping your terms exactly as you said them.
   Stop, letting go of the shortcut, or the silence timeout. Pause never
   sends. With *Copy the result automatically*, just below it, on as
   well, you talk, stop and paste.
-- **Send**, in the transcript's corner, sends the transcript as it
+- **Send**, beside *Language*, sends the transcript as it
   stands in the window. To get something else from the same words, pick
   another prompt and press Send again.
-- **Prompt** and **Language**, on the record page: the prompt says what
-  to make of what you said (see below), and the language keeps the one
-  you spoke or translates.
-- **Copy**: the clipboard buttons beside *Transcript* and *Result* copy
-  that box.
-- **Model**, under the result: picks who writes the next result. It
-  lists each service you have a key for, at the model chosen in
-  Settings, and every model on your local server while it is running
+- **Prompt** and **Language**, between the transcript and the result:
+  the prompt says what to make of what you said (see below), and the
+  language keeps the one you spoke or translates.
+- **Copy**: the clipboard icon at the top right of *Transcript* and
+  *Result* copies that box.
+- **Model**, beside *Result* in its header: picks who writes the next
+  result. It lists each service you have a key for, at the model chosen
+  in Settings, and every model on your local server while it is running
   (Ramble looks for it at startup, after you save settings, and every
-  30 seconds). Beside it: the tokens the last result took, as the
-  service counted them, and the total for every result since Ramble
-  started (it starts at zero each time).
+  30 seconds).
+- **Tokens**, in the line under the result: what the last result took,
+  as the service counted them, and the total for every result since
+  Ramble started (it starts at zero each time).
 - **Settings** has four tabs: General, Recording, Prompts and Models.
   **Theme** (General) is Light, Dark or *Same as the system*.
 - Closing the window hides Ramble in the tray. Quit is in the tray menu.
@@ -192,7 +208,10 @@ Push a tag that matches the workspace version (`v0.2.0` for
 `.github/workflows/release.yml` then checks formatting, lints and
 tests, builds Windows and Linux for x64 and ARM64 and the macOS app for
 Apple silicon, and attaches every download with `SHA256SUMS` to the
-release.
+release. The newest release (not a pre-release or a draft) is what
+running copies update to; `ramble-v…-macos.zip` is there for them, as
+an app can't install a disk image. The repository must be public:
+GitHub serves a private one's downloads only with a token.
 
 - **No Intel Mac build.** Transcription needs ONNX Runtime 1.24, which
   Microsoft doesn't publish for Intel Macs, and its source repository
@@ -210,7 +229,7 @@ release.
 |---|---|
 | `crates/core` | The engine, no UI: `capture` (cpal), `segmenter` (resample, VAD, silence clock), `models` (download), `session` (threads, events), `llm` (Anthropic, Gemini, and Chat Completions for OpenAI, DeepSeek and local servers), `config` |
 | `crates/core/examples/transcribe_wav.rs` | Runs a WAV file through the same path as the mic, for testing without talking |
-| `crates/desktop` | The Slint window, tray and global shortcut |
+| `crates/desktop` | The Slint window, tray and global shortcut; `update` (GitHub Releases) and `instance` (one copy at a time) |
 | `packaging/` | `Ramble.app` (macOS) and the `.desktop` entry (Linux) |
 | `docs/instructions.md` | Examples and tips for prompts |
 

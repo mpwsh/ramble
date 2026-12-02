@@ -11,8 +11,10 @@
 
 slint::include_modules!();
 
+mod instance;
 mod shortcut;
 mod titlebar;
+mod update;
 
 use std::cell::RefCell;
 use std::mem;
@@ -30,6 +32,15 @@ use ramble_core::{
 use slint::{ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, VecModel};
 
 fn main() {
+    // Before the logger: a second copy exits without touching the
+    // running one's log.
+    let claim = instance::claim(|| {
+        let _ = slint::invoke_from_event_loop(|| with_app(|app| app.show_window()));
+    });
+    if let instance::Claim::AlreadyRunning = claim {
+        return;
+    }
+
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,ort=warn,transcribe_rs=warn"),
     )
@@ -72,6 +83,8 @@ fn main() {
         local_models: None,
         local_check_running: false,
         local_timer: slint::Timer::default(),
+        update: None,
+        update_timer: slint::Timer::default(),
     };
     APP.with(|slot| *slot.borrow_mut() = Some(app));
 
@@ -86,6 +99,13 @@ fn main() {
                 app.set_status("Copied");
             }
         });
+    });
+    ui.on_update_clicked(|| with_app(App::start_update));
+    ui.on_update_dismissed(|| with_app(App::dismiss_update));
+    ui.on_open_releases_page(|| {
+        if let Err(e) = open::that(update::RELEASES_PAGE) {
+            log::warn!("opening {}: {e}", update::RELEASES_PAGE);
+        }
     });
     ui.on_copy_transcript(|| {
         with_app(|app| {
@@ -187,6 +207,21 @@ fn main() {
     let start_hidden = with_app_ret(|app| app.cfg.start_in_tray).unwrap_or(false);
     if !start_hidden {
         ui.show().expect("show the window");
+    }
+
+    // Updates: once per start, never again while it runs. What an
+    // earlier update left behind goes first.
+    update::clean_up();
+    if std::env::var_os("RAMBLE_NO_UPDATE_CHECK").is_none() {
+        std::thread::spawn(|| match update::check() {
+            Ok(Some(release)) => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| app.offer_update(release));
+                });
+            }
+            Ok(None) => log::info!("Ramble {} is the latest", update::CURRENT),
+            Err(e) => log::warn!("update check: {e}"),
+        });
     }
 
     // Tray and shortcut are made inside the running loop: macOS wants
@@ -293,6 +328,10 @@ struct App {
     /// Looks at the local server now and then, so it shows up in the
     /// picker once it is started.
     local_timer: slint::Timer,
+    /// A newer release found at start, until it is taken or dismissed.
+    update: Option<update::Release>,
+    /// Shows the update's download progress.
+    update_timer: slint::Timer,
 }
 
 /// How often the local server is looked for. A refused connection to
@@ -657,10 +696,93 @@ impl App {
         }
     }
 
+    /// A newer release: offer it in the bar.
+    fn offer_update(&mut self, release: update::Release) {
+        log::info!("Ramble {} is available", release.version);
+        self.ui.set_update_text(
+            format!(
+                "Ramble {} is available. You have {}.",
+                release.version,
+                update::CURRENT
+            )
+            .into(),
+        );
+        self.ui.set_update_offered(true);
+        self.ui.set_update_failed(false);
+        self.update = Some(release);
+    }
+
+    /// "Update and restart": download, check, install, restart. The
+    /// work runs off the window's thread; the bar shows how far it got.
+    fn start_update(&mut self) {
+        if self.phase != State::Idle {
+            return;
+        }
+        let Some(release) = self.update.clone() else {
+            return;
+        };
+        self.ui.set_update_offered(false);
+        self.ui.set_update_failed(false);
+        let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let shown = progress.clone();
+        let version = release.version.clone();
+        self.ui
+            .set_update_text(format!("Downloading Ramble {version}…").into());
+        let ui = self.ui.as_weak();
+        self.update_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(200),
+            move || {
+                let done = f32::from_bits(shown.load(std::sync::atomic::Ordering::Relaxed));
+                if let Some(ui) = ui.upgrade() {
+                    ui.set_update_text(
+                        format!("Downloading Ramble {version}… {:.0}%", done * 100.0).into(),
+                    );
+                }
+            },
+        );
+        std::thread::spawn(move || {
+            let result = update::download(&release, &progress).and_then(|archive| {
+                let _ = slint::invoke_from_event_loop(|| {
+                    with_app(|app| {
+                        app.update_timer.stop();
+                        app.ui.set_update_text("Installing…".into());
+                    });
+                });
+                update::install(&archive)
+            });
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    app.update_timer.stop();
+                    let failed = match result {
+                        Ok(exe) => update::relaunch(&exe).err(),
+                        Err(e) => Some(e),
+                    };
+                    if let Some(e) = failed {
+                        log::warn!("update: {e}");
+                        app.ui
+                            .set_update_text(format!("Couldn't update: {e}.").into());
+                        app.ui.set_update_failed(true);
+                    }
+                });
+            });
+        });
+    }
+
+    /// "Not now": the bar goes until the next start.
+    fn dismiss_update(&mut self) {
+        self.update = None;
+        self.ui.set_update_text("".into());
+        self.ui.set_update_offered(false);
+        self.ui.set_update_failed(false);
+    }
+
     fn show_window(&self) {
+        use slint::winit_030::WinitWindowAccessor;
         let _ = self.ui.show();
-        // Bring it forward if it was behind other windows.
+        // Bring it forward if it was minimized or behind other windows.
         self.ui.window().set_minimized(false);
+        self.ui.window().with_winit_window(|w| w.focus_window());
     }
 
     // ── Settings page ──
@@ -1229,6 +1351,11 @@ impl App {
             self.hotkey_down = true;
             match self.cfg.hotkey_mode {
                 HotkeyMode::Toggle => self.record_action(),
+                HotkeyMode::StartStop => match self.phase {
+                    State::Idle => self.record_action(),
+                    State::Listening | State::Paused => self.stop(),
+                    State::Preparing | State::Finishing | State::Summarizing => {}
+                },
                 HotkeyMode::Hold => match self.phase {
                     State::Idle | State::Paused => {
                         self.held_since = Some(Instant::now());
@@ -1313,6 +1440,7 @@ impl App {
                     match self.cfg.hotkey_mode {
                         HotkeyMode::Hold => format!("Hold {words} to record"),
                         HotkeyMode::Toggle => format!("Start or pause from anywhere: {words}"),
+                        HotkeyMode::StartStop => format!("Start or stop from anywhere: {words}"),
                     }
                     .into(),
                 );

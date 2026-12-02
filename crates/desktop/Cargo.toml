@@ -32,6 +32,20 @@ arboard = { version = "3.7", default-features = false }
 global-hotkey = "0.10"
 env_logger = "0.11"
 open = "5.4"
+# One Ramble at a time: a second launch asks the first to show itself
+# (a named pipe on Windows, a local socket elsewhere), as baucord does.
+interprocess = "2.4"
+# Updates from GitHub Releases (update.rs), as baucord's updater:
+# the release's JSON, the download, its SHA-256, the zip (deflate only,
+# all a release zip uses), and replacing the running binary.
+ureq = "3.5"
+serde_json.workspace = true
+sha2 = "0.10"
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+self-replace = "1.5"
+# Linux's release is a tar.gz.
+flate2 = "1.1"
+tar = "0.4"
 
 [features]
 default = ["skia"]

@@ -201,17 +201,22 @@ pub enum HotkeyMode {
     /// Each press starts, pauses or resumes, like the big button.
     #[default]
     Toggle,
+    /// One press starts, the next stops (and sends, when sending is
+    /// automatic).
+    #[serde(rename = "start-stop")]
+    StartStop,
 }
 
 impl HotkeyMode {
     /// Every mode, in the order the settings list them.
-    pub const ALL: [HotkeyMode; 2] = [HotkeyMode::Toggle, HotkeyMode::Hold];
+    pub const ALL: [HotkeyMode; 3] = [HotkeyMode::Toggle, HotkeyMode::StartStop, HotkeyMode::Hold];
 
     /// The name the settings show.
     pub fn label(self) -> &'static str {
         match self {
+            HotkeyMode::Toggle => "Toggle start / pause",
+            HotkeyMode::StartStop => "Toggle start / stop",
             HotkeyMode::Hold => "Hold to record",
-            HotkeyMode::Toggle => "Press to start or pause",
         }
     }
 }
@@ -533,6 +538,26 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_modes_keep_their_saved_names() {
+        for (mode, saved) in [
+            (HotkeyMode::Toggle, "toggle"),
+            (HotkeyMode::StartStop, "start-stop"),
+            (HotkeyMode::Hold, "hold"),
+        ] {
+            let cfg = Config {
+                hotkey_mode: mode,
+                ..Config::default()
+            };
+            let text = toml::to_string_pretty(&cfg).unwrap();
+            assert!(
+                text.contains(&format!("hotkey_mode = \"{saved}\"")),
+                "{text}"
+            );
+            assert_eq!(toml::from_str::<Config>(&text).unwrap().hotkey_mode, mode);
+        }
+    }
 
     #[test]
     fn round_trips_through_toml() {

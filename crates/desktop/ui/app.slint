@@ -55,13 +55,6 @@ global Space {
     out property <length> page-top: 12px;
     out property <length> page-bottom: 14px;
     out property <length> label-column: 96px;
-    // From a text box's right edge to where its scrollbar ends: the
-    // box's 12px inset, the 14px bar, and a gap. Buttons inside a text
-    // box keep this far in, clear of the bar.
-    out property <length> scrollbar-room: 30px;
-    // What a text box keeps free at the right of its lines for a 28px
-    // button in its corner, clear of the scrollbar.
-    out property <length> corner-room: 56px;
     // Past this, lines of text get too long to read: the page stops
     // growing and centers.
     out property <length> page-max: 760px;
@@ -150,7 +143,10 @@ component LinkNote inherits HorizontalLayout {
                 stroke-width: 2;
             }
         }
+        // Over the text and the icon. Without x a narrower child is
+        // centered in the row, away from the link.
         focus := FocusScope {
+            x: 0;
             width: link.preferred-width;
             TouchArea {
                 mouse-cursor: pointer;
@@ -273,129 +269,6 @@ component SettingsTab inherits Rectangle {
     }
 }
 
-// A text box for the transcript and the result, with room kept free on
-// its right and at its bottom for buttons that sit inside it: the text
-// wraps before the copy button and scrolls clear of Send, where Slint's
-// TextEdit, padded alike on every side, ran text under them.
-component NoteBox inherits Rectangle {
-    in-out property <string> text <=> input.text;
-    in property <string> placeholder-text;
-    in property <bool> read-only <=> input.read-only;
-    in property <length> font-size <=> input.font-size;
-    /// For screen readers: "Transcript".
-    in property <string> label;
-    /// Kept free at the right of every line, for buttons in the corner.
-    in property <length> right-room: 0px;
-    /// Kept free under the last line, so it can scroll clear of a button
-    /// at the bottom.
-    in property <length> bottom-room: 0px;
-    callback edited(string);
-    out property <bool> has-focus: input.has-focus;
-
-    property <length> pad: 12px;
-
-    background: Palette.control-background;
-    border-radius: 4px;
-    border-width: 1px;
-    border-color: Palette.border;
-    forward-focus: input;
-    accessible-role: text-input;
-    accessible-label: root.label;
-    accessible-value: root.text;
-    accessible-placeholder-text: root.placeholder-text;
-    accessible-read-only: root.read-only;
-    accessible-action-set-value(v) => {
-        root.text = v;
-        root.edited(v);
-    }
-
-    ContextMenuArea {
-        Menu {
-            if !root.read-only: MenuItem {
-                title: "Cut";
-                enabled: input.has-selection;
-                activated => { input.cut(); }
-            }
-            MenuItem {
-                title: "Copy";
-                enabled: input.has-selection;
-                activated => { input.copy(); }
-            }
-            if !root.read-only: MenuItem {
-                title: "Paste";
-                activated => { input.paste(); }
-            }
-            MenuItem {
-                title: "Select all";
-                enabled: root.text != "";
-                activated => { input.select-all(); }
-            }
-        }
-
-        scroll := ScrollView {
-            x: root.pad;
-            y: root.pad;
-            width: parent.width - 2 * root.pad;
-            height: parent.height - 2 * root.pad;
-            content-width: self.visible-width;
-            content-height: max(self.visible-height, input.preferred-height + root.bottom-room);
-
-            input := TextInput {
-                // At the left: a narrower child is centered otherwise.
-                x: 0;
-                y: 0;
-                width: scroll.visible-width - root.right-room;
-                // Fills the box, so a click below the last line still
-                // puts the cursor in it.
-                height: max(scroll.visible-height, self.preferred-height);
-                single-line: false;
-                wrap: word-wrap;
-                color: Palette.foreground;
-                selection-background-color: Palette.selection-background;
-                selection-foreground-color: Palette.selection-foreground;
-                page-height: scroll.visible-height;
-                // The box speaks for it.
-                accessible-role: none;
-                edited => { root.edited(self.text); }
-                // Keeps the cursor in view as it moves or text arrives.
-                cursor-position-changed(cpos) => {
-                    if cpos.y + scroll.content-y < 0px {
-                        scroll.content-y = min(0px, -cpos.y);
-                    } else if cpos.y + scroll.content-y > scroll.visible-height - 20px {
-                        scroll.content-y = min(0px,
-                            max(scroll.visible-height - scroll.content-height,
-                                scroll.visible-height - cpos.y - 20px));
-                    }
-                }
-            }
-        }
-    }
-
-    if root.text == "": Text {
-        x: root.pad;
-        y: root.pad;
-        width: parent.width - 2 * root.pad - root.right-room;
-        text: root.placeholder-text;
-        font-size: input.font-size;
-        color: Palette.foreground;
-        opacity: 0.6;
-        wrap: word-wrap;
-        accessible-role: none;
-    }
-
-    // Focus: the accent along the bottom edge, as the other fields show it.
-    if input.has-focus: Rectangle {
-        x: root.border-radius;
-        y: parent.height - self.height;
-        width: parent.width - 2 * root.border-radius;
-        height: 2px;
-        border-radius: 1px;
-        background: Palette.accent-background;
-    }
-
-    @children
-}
-
 // A label above a field.
 component Label inherits Text {
     color: Palette.foreground;
@@ -462,12 +335,17 @@ component CopyButton inherits Rectangle {
     callback clicked();
     property <bool> copied;
 
+    /// Just the icon until hovered: for a box's header, as code blocks
+    /// show theirs.
+    in property <bool> ghost;
+
     width: 32px;
     height: 32px;
     border-radius: 8px;
     background: touch.pressed ? Palette.alternate-background.darker(0.1)
-        : touch.has-hover ? Palette.alternate-background : Palette.background;
-    border-width: 1px;
+        : touch.has-hover ? Palette.alternate-background
+        : root.ghost ? transparent : Palette.background;
+    border-width: root.ghost ? 0px : 1px;
     border-color: Palette.border;
     opacity: root.enabled ? 1.0 : 0.4;
     animate background { duration: 150ms; easing: ease-out; }
@@ -525,6 +403,242 @@ component CopyButton inherits Rectangle {
                 return accept;
             }
             reject
+        }
+    }
+}
+
+// A box of text with its title and a copy button in a header row inside
+// it, as a code block shows its language and its copy icon. A
+// TextInput in a ScrollView rather than a TextEdit, so the header is
+// part of the box and the text scrolls under it, not under the button.
+component NoteBox inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
+    in property <bool> read-only <=> input.read-only;
+    in property <length> font-size <=> input.font-size;
+    /// Shown at the top left: "Transcript".
+    in property <string> title;
+    /// For screen readers: "Transcript".
+    in property <string> label;
+    /// The copy button's name, for screen readers: "Copy transcript".
+    in property <string> copy-label;
+    callback copy();
+    callback edited(string);
+    out property <bool> has-focus: input.has-focus;
+
+    property <length> pad: 12px;
+    out property <length> header-height: 36px;
+    /// Between the title and the copy button: where something placed in
+    /// the header (`@children`) may go.
+    out property <length> header-start: root.pad + title.width + 4px;
+    out property <length> header-end: root.width - 6px - 28px - 4px;
+
+    background: Palette.control-background;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Palette.border;
+    forward-focus: input;
+    accessible-role: text-input;
+    accessible-label: root.label;
+    accessible-value: root.text;
+    accessible-placeholder-text: root.placeholder-text;
+    accessible-read-only: root.read-only;
+    accessible-action-set-value(v) => {
+        root.text = v;
+        root.edited(v);
+    }
+
+    // The header: the title on the left, copy on the right.
+    title := Text {
+        x: root.pad;
+        y: 0;
+        width: min(self.preferred-width, parent.width - 2 * root.pad - 32px);
+        height: root.header-height;
+        text: root.title;
+        color: Palette.foreground;
+        opacity: 0.7;
+        font-size: Type.meta;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    CopyButton {
+        x: parent.width - self.width - 6px;
+        y: (root.header-height - self.height) / 2;
+        width: 28px;
+        height: 28px;
+        ghost: true;
+        label: root.copy-label;
+        enabled: root.text != "";
+        clicked => { root.copy(); }
+    }
+
+    ContextMenuArea {
+        y: root.header-height;
+        height: parent.height - root.header-height;
+        Menu {
+            if !root.read-only: MenuItem {
+                title: "Cut";
+                enabled: input.has-selection;
+                activated => { input.cut(); }
+            }
+            MenuItem {
+                title: "Copy";
+                enabled: input.has-selection;
+                activated => { input.copy(); }
+            }
+            if !root.read-only: MenuItem {
+                title: "Paste";
+                activated => { input.paste(); }
+            }
+            MenuItem {
+                title: "Select all";
+                enabled: root.text != "";
+                activated => { input.select-all(); }
+            }
+        }
+
+        scroll := ScrollView {
+            x: root.pad;
+            y: 0;
+            width: parent.width - 2 * root.pad;
+            height: parent.height - root.pad;
+            content-width: self.visible-width;
+            content-height: max(self.visible-height, input.preferred-height);
+
+            input := TextInput {
+                // At the left: a narrower child is centered otherwise.
+                x: 0;
+                y: 0;
+                width: scroll.visible-width;
+                // Fills the box, so a click below the last line still
+                // puts the cursor in it.
+                height: max(scroll.visible-height, self.preferred-height);
+                single-line: false;
+                wrap: word-wrap;
+                color: Palette.foreground;
+                selection-background-color: Palette.selection-background;
+                selection-foreground-color: Palette.selection-foreground;
+                page-height: scroll.visible-height;
+                // The box speaks for it.
+                accessible-role: none;
+                edited => { root.edited(self.text); }
+                // Keeps the cursor in view as it moves or text arrives.
+                cursor-position-changed(cpos) => {
+                    if cpos.y + scroll.content-y < 0px {
+                        scroll.content-y = min(0px, -cpos.y);
+                    } else if cpos.y + scroll.content-y > scroll.visible-height - 20px {
+                        scroll.content-y = min(0px,
+                            max(scroll.visible-height - scroll.content-height,
+                                scroll.visible-height - cpos.y - 20px));
+                    }
+                }
+            }
+        }
+    }
+
+    if root.text == "": Text {
+        x: root.pad;
+        y: root.header-height;
+        width: parent.width - 2 * root.pad;
+        text: root.placeholder-text;
+        font-size: input.font-size;
+        color: Palette.foreground;
+        opacity: 0.6;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+
+    // Focus: the accent along the bottom edge, as the other fields show it.
+    if input.has-focus: Rectangle {
+        x: root.border-radius;
+        y: parent.height - self.height;
+        width: parent.width - 2 * root.border-radius;
+        height: 2px;
+        border-radius: 1px;
+        background: Palette.accent-background;
+    }
+
+    // In the header, between the title and copy (see header-start).
+    @children
+}
+
+// A small dropdown for a box's header: the choice and a chevron, no
+// frame until hovered, the list opening below it. The full ComboBox is
+// 32px with a border: too heavy for a header.
+component HeaderPicker inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current-index;
+    /// For screen readers: "Summary model".
+    in property <string> label;
+    callback selected(int);
+
+    height: 28px;
+    width: row.preferred-width;
+    border-radius: 6px;
+    background: touch.pressed ? Palette.alternate-background.darker(0.1)
+        : touch.has-hover ? Palette.alternate-background : transparent;
+    animate background { duration: 150ms; easing: ease-out; }
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.model[root.current-index];
+    accessible-action-default => { root.open(); }
+
+    function open() {
+        menu.show({ x: 0px, y: root.height + 2px });
+    }
+
+    Rectangle {
+        border-radius: parent.border-radius;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Palette.accent-background;
+    }
+    menu := ContextMenuArea {
+        Menu {
+            for item[i] in root.model: MenuItem {
+                title: item;
+                checkable: true;
+                checked: i == root.current-index;
+                activated => { root.selected(i); }
+            }
+        }
+        row := HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 6px;
+            spacing: 4px;
+            Text {
+                // Shrinks with the header, ending in "…".
+                min-width: 0px;
+                horizontal-stretch: 1;
+                text: root.model[root.current-index];
+                color: Palette.foreground;
+                font-size: Type.meta;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            IconDisplay {
+                width: 12px;
+                height: 12px;
+                y: (parent.height - self.height) / 2;
+                icon: IconSet.ChevronDown;
+                size: 12px;
+                stroke: Palette.foreground;
+                stroke-width: 2;
+                opacity: 0.7;
+            }
+        }
+        focus := FocusScope {
+            touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open(); }
+            }
+            key-pressed(event) => {
+                if event.text == " " || event.text == Key.Return || event.text == Key.DownArrow {
+                    root.open();
+                    return accept;
+                }
+                reject
+            }
         }
     }
 }
@@ -900,7 +1014,7 @@ export component MainWindow inherits Window {
     /// The same in words, for the field.
     in property <string> hotkey-display;
     in-out property <bool> capturing-shortcut;
-    in property <[string]> hotkey-mode-labels: ["Press to start or pause", "Hold to record"];
+    in property <[string]> hotkey-mode-labels: ["Toggle start / pause", "Toggle start / stop", "Hold to record"];
     in-out property <int> hotkey-mode-index;
     /// Send the transcript whenever recording stops.
     in-out property <bool> auto-send;
@@ -931,6 +1045,18 @@ export component MainWindow inherits Window {
     in property <string> speech-model-error;
     in property <string> settings-note;
     in property <bool> settings-note-is-error;
+
+    // ── Updates (main.rs, update.rs) ──
+    /// The update bar: "Ramble 0.2.3 is available", the download's
+    /// progress, or why it failed. Empty: no bar.
+    in property <string> update-text;
+    /// An update waits for a yes: the bar offers it.
+    in property <bool> update-offered;
+    /// The update failed: the bar points to the releases page.
+    in property <bool> update-failed;
+    callback update-clicked();
+    callback update-dismissed();
+    callback open-releases-page();
 
     /// The big button: start, pause or resume.
     callback record-clicked();
@@ -1013,6 +1139,45 @@ export component MainWindow inherits Window {
                 padding-bottom: Space.page-bottom;
                 spacing: Space.group;
 
+                // A newer release, offered once per start (main.rs).
+                if root.update-text != "": Rectangle {
+                    background: Palette.alternate-background;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    HorizontalLayout {
+                        padding: Space.row;
+                        padding-left: 12px;
+                        spacing: Space.row;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.update-text;
+                            color: root.update-failed ? Theme.error : Palette.foreground;
+                            font-size: Type.meta;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        if root.update-failed: VerticalLayout {
+                            alignment: center;
+                            TextLink {
+                                text: "Download page";
+                                clicked => { root.open-releases-page(); }
+                            }
+                        }
+                        if root.update-offered: Button {
+                            text: "Update and restart";
+                            primary: true;
+                            // Not mid-recording: the restart would end it.
+                            enabled: root.phase == Phase.idle;
+                            clicked => { root.update-clicked(); }
+                        }
+                        if root.update-offered || root.update-failed: Button {
+                            text: "Not now";
+                            clicked => { root.update-dismissed(); }
+                        }
+                    }
+                }
+
                 // The buttons, what they are doing, and settings.
                 HorizontalLayout {
                     spacing: Space.group;
@@ -1077,8 +1242,22 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Labels above the pickers: two columns fit the narrowest
-                // window, where labels beside them did not.
+                NoteBox {
+                    vertical-stretch: 1;
+                    text <=> root.transcript;
+                    title: root.phase == Phase.paused
+                        ? "Transcript · paused, edit it and resume" : "Transcript";
+                    label: "Transcript";
+                    copy-label: "Copy transcript";
+                    read-only: !root.transcript-editable;
+                    font-size: Type.body;
+                    placeholder-text: "What you say appears here as you talk";
+                    copy => { root.copy-transcript(); }
+                }
+
+                // What to make of the transcript, and Send, between what
+                // was said and what comes of it. Labels above the pickers:
+                // two columns fit the narrowest window.
                 HorizontalLayout {
                     spacing: Space.group;
                     VerticalLayout {
@@ -1103,41 +1282,10 @@ export component MainWindow inherits Window {
                             selected => { root.quick-options-changed(); }
                         }
                     }
-                }
-
-                VerticalLayout {
-                    vertical-stretch: 1;
-                    spacing: Space.tight;
-                    Label {
-                        text: root.phase == Phase.paused
-                            ? "Transcript · paused, edit it and resume" : "Transcript";
-                    }
-                    // Send lives in the transcript's own corner: it acts on
-                    // this text, as it stands.
-                    // Copy in the top corner and Send in the bottom one, both
-                    // clear of the scrollbar; the text keeps out of their way.
-                    NoteBox {
-                        vertical-stretch: 1;
-                        text <=> root.transcript;
-                        label: "Transcript";
-                        read-only: !root.transcript-editable;
-                        font-size: Type.body;
-                        placeholder-text: "What you say appears here as you talk";
-                        // Clear of Send as well as the copy button.
-                        right-room: max(Space.corner-room, send.width + Space.scrollbar-room - 4px);
-                        bottom-room: 44px;
-                        CopyButton {
-                            x: parent.width - self.width - Space.scrollbar-room;
-                            y: Space.row;
-                            width: 28px;
-                            height: 28px;
-                            label: "Copy transcript";
-                            enabled: root.transcript != "";
-                            clicked => { root.copy-transcript(); }
-                        }
-                        send := Button {
-                            x: parent.width - self.width - Space.scrollbar-room;
-                            y: parent.height - self.height - Space.row;
+                    // Level with the pickers it sends with.
+                    VerticalLayout {
+                        alignment: end;
+                        Button {
                             text: "Send";
                             primary: true;
                             enabled: !root.busy && root.transcript != "";
@@ -1149,61 +1297,55 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     vertical-stretch: 1.4;
                     spacing: Space.tight;
-                    Label { text: "Result"; }
-                    NoteBox {
+                    result-box := NoteBox {
                         vertical-stretch: 1;
                         text <=> root.result;
+                        title: "Result";
                         label: "Result";
+                        copy-label: "Copy result";
                         font-size: Type.reading;
                         placeholder-text: "The result appears here when you send the transcript";
-                        right-room: Space.corner-room;
-                        CopyButton {
-                            x: parent.width - self.width - Space.scrollbar-room;
-                            y: Space.row;
-                            width: 28px;
-                            height: 28px;
-                            enabled: root.result != "";
-                            clicked => { root.copy-result(); }
+                        copy => { root.copy-result(); }
+                        // Who writes the next result, changed in place.
+                        if root.model-picker-labels.length > 0: HeaderPicker {
+                            x: result-box.header-start;
+                            y: (result-box.header-height - self.height) / 2;
+                            width: min(self.preferred-width,
+                                result-box.header-end - result-box.header-start);
+                            model: root.model-picker-labels;
+                            current-index: root.model-picker-index;
+                            label: "Summary model";
+                            selected(i) => {
+                                root.model-picker-index = i;
+                                root.model-picked(i);
+                            }
+                        }
+                        if root.model-picker-labels.length == 0: TextLink {
+                            x: result-box.header-start + 4px;
+                            y: (result-box.header-height - self.height) / 2;
+                            text: "Set up a model";
+                            clicked => { root.open-model-settings(); }
                         }
                     }
-                    // Which model writes it, changed in place, and what the
-                    // last result took.
+                    // What the last result took, and every result since
+                    // Ramble started. Plex Mono: the counts line up from one
+                    // result to the next. Always there, empty until the first
+                    // result: the boxes don't jump when it comes.
                     HorizontalLayout {
+                        min-height: 16px;
                         spacing: Space.row;
-                        // A steady width whatever is beside it; narrower only
-                        // when the window is.
-                        if root.model-picker-labels.length > 0: ComboBox {
-                            horizontal-stretch: 0;
-                            preferred-width: 300px;
-                            min-width: 180px;
-                            model: root.model-picker-labels;
-                            current-index <=> root.model-picker-index;
-                            accessible-label: "Summary model";
-                            selected => { root.model-picked(self.current-index); }
-                        }
-                        if root.model-picker-labels.length == 0: VerticalLayout {
-                            alignment: center;
-                            TextLink {
-                                text: "Set up a model to send the transcript to";
-                                clicked => { root.open-model-settings(); }
-                            }
+                        padding-left: 2px;
+                        padding-right: 2px;
+                        Label {
+                            text: root.usage;
+                            font-family: Type.mono;
+                            overflow: elide;
                         }
                         Rectangle { horizontal-stretch: 1; }
-                        // This result's tokens, and every result's since start.
-                        VerticalLayout {
-                            alignment: center;
-                            spacing: 2px;
-                            if root.usage != "": Label {
-                                text: root.usage;
-                                horizontal-alignment: right;
-                                // Plex Mono: the counts line up from one result to the next.
-                                font-family: Type.mono;
-                            }
-                            if root.total-usage != "": Label {
-                                text: root.total-usage;
-                                horizontal-alignment: right;
-                                font-family: Type.mono;
-                            }
+                        Label {
+                            text: root.total-usage;
+                            font-family: Type.mono;
+                            horizontal-alignment: right;
                         }
                     }
                 }
