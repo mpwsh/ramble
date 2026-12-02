@@ -24,6 +24,11 @@ Each release has a download for every desktop:
 
 Unless the release was signed with a Developer ID, macOS refuses the
 first launch: System Settings → Privacy & Security → *Open Anyway*.
+
+You can also do
+```bash
+xattr -dr com.apple.quarantine "/Applications/Ramble.app"
+```
 It asks for the microphone on the first recording.
 
 On Linux, put `ramble` on your `PATH` and, for the app menu,
