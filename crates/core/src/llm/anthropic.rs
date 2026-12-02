@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::Request;
 use super::http::{agent, net_err, read_json};
+use super::{Completion, Request, Usage};
 use crate::Error;
 
 const DEFAULT_BASE: &str = "https://api.anthropic.com/v1";
@@ -21,11 +21,11 @@ fn base() -> String {
 const VERSION: &str = "2023-06-01";
 const SERVICE: &str = "Anthropic";
 
-pub(super) fn complete(req: &Request) -> Result<String, Error> {
+pub(super) fn complete(req: &Request) -> Result<Completion, Error> {
     complete_at(&base(), req)
 }
 
-pub(super) fn complete_at(base: &str, req: &Request) -> Result<String, Error> {
+pub(super) fn complete_at(base: &str, req: &Request) -> Result<Completion, Error> {
     let body = json!({
         "model": req.model,
         "max_tokens": 8192,
@@ -39,7 +39,18 @@ pub(super) fn complete_at(base: &str, req: &Request) -> Result<String, Error> {
         .send_json(&body)
         .map_err(|e| net_err(SERVICE, e))?;
     let json = read_json(resp, SERVICE)?;
-    Ok(text_of(&json))
+    Ok(Completion {
+        text: text_of(&json),
+        usage: usage_of(&json),
+    })
+}
+
+/// `usage.input_tokens` / `output_tokens`.
+fn usage_of(json: &serde_json::Value) -> Option<Usage> {
+    Some(Usage {
+        input: json.pointer("/usage/input_tokens")?.as_u64()?,
+        output: json.pointer("/usage/output_tokens")?.as_u64()?,
+    })
 }
 
 /// The text blocks of a Messages response, joined.

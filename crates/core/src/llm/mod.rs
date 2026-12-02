@@ -14,4 +14,4 @@ mod request;
 mod tests;
 
 pub use prompt::system_prompt;
-pub use request::{Request, list_models};
+pub use request::{Completion, Request, Usage, list_models};

@@ -24,10 +24,10 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use ramble_core::config::LANGUAGES;
 use ramble_core::{
-    Config, Engine, Event, HotkeyMode, Mode, Provider, State, StopReason, Theme, capture, llm,
+    Config, Engine, Event, HotkeyMode, Prompt, Provider, State, StopReason, Theme, capture, llm,
     models,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, VecModel};
 
 fn main() {
     env_logger::Builder::from_env(
@@ -66,6 +66,11 @@ fn main() {
         quiet_secs: 0,
         stop_after_secs: 0,
         clock: slint::Timer::default(),
+        picker: Vec::new(),
+        tokens_total: 0,
+        local_models: None,
+        local_check_running: false,
+        local_timer: slint::Timer::default(),
     };
     APP.with(|slot| *slot.borrow_mut() = Some(app));
 
@@ -81,6 +86,29 @@ fn main() {
             }
         });
     });
+    ui.on_copy_transcript(|| {
+        with_app(|app| {
+            let text = app.ui.get_transcript().to_string();
+            if app.copy_text(text) {
+                app.set_status("Transcript copied");
+            }
+        });
+    });
+    ui.on_model_picked(|i| with_app(move |app| app.model_picked(i)));
+    ui.on_open_model_settings(|| {
+        with_app(|app| {
+            app.ui.set_settings_tab(3);
+            app.ui.set_settings_open(true);
+            app.read_settings_page();
+            app.refresh_devices();
+            app.show_speech_model();
+        });
+    });
+    ui.on_prompt_edit_selected(|i| with_app(move |app| app.show_prompt_editor(i)));
+    ui.on_prompt_edited(|| with_app(App::prompt_edited));
+    ui.on_prompt_add(|| with_app(App::prompt_add));
+    ui.on_prompt_delete(|| with_app(App::prompt_delete));
+    ui.on_prompts_restore(|| with_app(App::prompts_restore));
     ui.on_quick_options_changed(|| with_app(App::quick_options_changed));
     ui.on_provider_switched(|i| with_app(move |app| app.provider_switched(i)));
     ui.on_fetch_models(|| with_app(App::fetch_models));
@@ -251,6 +279,47 @@ struct App {
     stop_after_secs: u32,
     /// Ticks the duration and countdown during a session.
     clock: slint::Timer,
+    /// What the model picker under the result lists, in its order.
+    picker: Vec<(Provider, String)>,
+    /// Tokens in and out of every result since Ramble started. Not
+    /// saved: it starts at zero each time.
+    tokens_total: u64,
+    /// The local server's models when it last answered; `None` when it
+    /// did not (or has not been asked yet).
+    local_models: Option<Vec<String>>,
+    /// A look at the local server is under way: don't start another.
+    local_check_running: bool,
+    /// Looks at the local server now and then, so it shows up in the
+    /// picker once it is started.
+    local_timer: slint::Timer,
+}
+
+/// How often the local server is looked for. A refused connection to
+/// localhost costs nothing.
+const LOCAL_CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// The provider's name in the model picker: short, the model follows.
+fn short_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Anthropic => "Anthropic",
+        Provider::Google => "Google",
+        Provider::OpenAi => "OpenAI",
+        Provider::DeepSeek => "DeepSeek",
+        Provider::Local => "Local",
+    }
+}
+
+/// `1234` → `"1,234"`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn strings(items: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
@@ -269,7 +338,6 @@ fn mmss(secs: u32) -> String {
 impl App {
     fn init_window(&mut self) {
         let ui = &self.ui;
-        ui.set_mode_labels(strings(Mode::ALL.iter().map(|m| m.label().to_owned())));
         ui.set_provider_labels(strings(Provider::ALL.iter().map(|p| p.label().to_owned())));
         self.languages = LANGUAGES.iter().map(|&l| l.to_owned()).collect();
         let saved = self.cfg.translate_to.trim().to_owned();
@@ -285,7 +353,12 @@ impl App {
             std::iter::once("Same as spoken".to_owned()).chain(self.languages.iter().cloned()),
         ));
         self.show_quick_options();
-        self.ui.set_send_label(send_label(self.cfg.mode).into());
+        self.refresh_picker();
+        self.check_local();
+        self.local_timer
+            .start(slint::TimerMode::Repeated, LOCAL_CHECK_EVERY, || {
+                with_app(App::check_local);
+            });
         self.refresh_devices();
         self.fill_settings_page();
         self.set_phase(State::Idle);
@@ -301,11 +374,15 @@ impl App {
     // ── Record page ──
 
     fn show_quick_options(&self) {
-        let mode = Mode::ALL
+        self.ui
+            .set_prompt_labels(strings(self.cfg.prompts.iter().map(|p| p.name.clone())));
+        let picked = self
+            .cfg
+            .prompts
             .iter()
-            .position(|&m| m == self.cfg.mode)
+            .position(|p| p.name == self.cfg.prompt)
             .unwrap_or(0);
-        self.ui.set_mode_index(mode as i32);
+        self.ui.set_prompt_index(picked as i32);
         let lang = self.cfg.translate_to.trim();
         let index = if lang.is_empty() {
             0
@@ -318,19 +395,20 @@ impl App {
         self.ui.set_language_index(index as i32);
     }
 
-    /// Output mode and language, as picked on the record page: saved at
+    /// Prompt and language, as picked on the record page: saved at
     /// once, since they are not part of the settings page's Save.
     fn quick_options_changed(&mut self) {
-        let mode = usize::try_from(self.ui.get_mode_index()).unwrap_or(0);
-        self.cfg.mode = Mode::ALL.get(mode).copied().unwrap_or_default();
+        let picked = usize::try_from(self.ui.get_prompt_index()).unwrap_or(0);
+        if let Some(prompt) = self.cfg.prompts.get(picked) {
+            self.cfg.prompt.clone_from(&prompt.name);
+        }
         let lang = usize::try_from(self.ui.get_language_index()).unwrap_or(0);
         self.cfg.translate_to = lang
             .checked_sub(1)
             .and_then(|i| self.languages.get(i).cloned())
             .unwrap_or_default();
-        self.draft.mode = self.cfg.mode;
+        self.draft.prompt.clone_from(&self.cfg.prompt);
         self.draft.translate_to.clone_from(&self.cfg.translate_to);
-        self.ui.set_send_label(send_label(self.cfg.mode).into());
         if let Err(e) = self.cfg.save() {
             log::warn!("saving settings: {e}");
         }
@@ -346,6 +424,7 @@ impl App {
                 self.previous_note = Some((self.ui.get_transcript(), self.ui.get_result()));
                 self.ui.set_transcript("".into());
                 self.ui.set_result("".into());
+                self.ui.set_usage("".into());
                 self.recorded = Duration::ZERO;
                 self.send_after_stop = false;
                 self.set_status("Starting…");
@@ -384,11 +463,17 @@ impl App {
             return;
         }
         self.ui.set_result("".into());
+        self.ui.set_usage("".into());
         self.engine.summarize(self.cfg.clone(), transcript);
     }
 
     fn copy_result(&mut self) -> bool {
         let text = self.ui.get_result().to_string();
+        self.copy_text(text)
+    }
+
+    /// Puts `text` on the clipboard; false (and says so) when it can't.
+    fn copy_text(&mut self, text: String) -> bool {
         if text.is_empty() {
             return false;
         }
@@ -397,7 +482,7 @@ impl App {
                 Ok(c) => self.clipboard = Some(c),
                 Err(e) => {
                     log::warn!("clipboard: {e}");
-                    self.show_error("Could not copy. Select the result and copy it yourself.");
+                    self.show_error("Could not copy. Select the text and copy it yourself.");
                     return false;
                 }
             }
@@ -406,7 +491,7 @@ impl App {
             Some(Ok(())) => true,
             Some(Err(e)) => {
                 log::warn!("clipboard: {e}");
-                self.show_error("Could not copy. Select the result and copy it yourself.");
+                self.show_error("Could not copy. Select the text and copy it yourself.");
                 false
             }
             None => false,
@@ -529,8 +614,20 @@ impl App {
                     self.summarize();
                 }
             }
-            Event::Result(r) => {
-                self.ui.set_result(r.into());
+            Event::Result { text, usage } => {
+                self.ui.set_result(text.into());
+                self.ui.set_usage(
+                    usage
+                        .map(|u| format!("{} in · {} out", grouped(u.input), grouped(u.output)))
+                        .unwrap_or_default()
+                        .into(),
+                );
+                if let Some(u) = usage {
+                    self.tokens_total += u.input + u.output;
+                    self.ui.set_total_usage(
+                        format!("Total: {} tokens", grouped(self.tokens_total)).into(),
+                    );
+                }
                 if let Some(tray) = &self.tray {
                     tray.set_has_result(true);
                 }
@@ -627,11 +724,19 @@ impl App {
         );
         ui.set_auto_send(d.auto_send);
         ui.set_theme_index(Theme::ALL.iter().position(|&t| t == d.theme).unwrap_or(0) as i32);
-        ui.set_instructions(d.instructions.clone().into());
+        ui.set_vocabulary(d.vocabulary.clone().into());
         ui.set_auto_copy(d.auto_copy);
         ui.set_start_in_tray(d.start_in_tray);
         self.show_speech_model();
         self.refresh_devices();
+        let picked = self
+            .draft
+            .prompts
+            .iter()
+            .position(|p| p.name == self.draft.prompt)
+            .unwrap_or(0);
+        self.show_prompt_list();
+        self.show_prompt_editor(picked as i32);
     }
 
     fn show_provider_fields(&self) {
@@ -692,7 +797,7 @@ impl App {
             .ok()
             .and_then(|i| Theme::ALL.get(i).copied())
             .unwrap_or_default();
-        d.instructions = ui.get_instructions().to_string();
+        d.vocabulary = ui.get_vocabulary().trim().to_owned();
         d.auto_copy = ui.get_auto_copy();
         d.start_in_tray = ui.get_start_in_tray();
         let device = usize::try_from(ui.get_device_index()).unwrap_or(0);
@@ -786,8 +891,8 @@ impl App {
             self.note_error("Not saved. Fix the shortcut above, then save.");
             return;
         }
+        self.tidy_prompt_names();
         // The record page's choices are saved as they change; keep them.
-        self.draft.mode = self.cfg.mode;
         self.draft.translate_to.clone_from(&self.cfg.translate_to);
         let hotkey_changed =
             self.draft.hotkey != self.cfg.hotkey || self.draft.hotkey_mode != self.cfg.hotkey_mode;
@@ -808,6 +913,10 @@ impl App {
         if hotkey_changed {
             self.register_hotkey();
         }
+        self.show_quick_options();
+        self.show_prompt_list();
+        self.refresh_picker();
+        self.check_local();
     }
 
     fn revert_settings(&mut self) {
@@ -827,6 +936,234 @@ impl App {
     fn note_error(&self, text: &str) {
         self.ui.set_settings_note(text.into());
         self.ui.set_settings_note_is_error(true);
+    }
+
+    // ── Model picker, under the result ──
+
+    /// Lists what can write the result now: each service with a key, at
+    /// its chosen model, and each model the local server has, when it
+    /// answered. The chosen one stays listed even when it can't run, so
+    /// the picker never shows something else as chosen.
+    fn refresh_picker(&mut self) {
+        let mut picker: Vec<(Provider, String)> = Provider::ALL
+            .iter()
+            .filter(|&&p| p != Provider::Local && self.cfg.api_key(p).is_some())
+            .map(|&p| (p, self.cfg.model(p)))
+            .collect();
+        if let Some(models) = &self.local_models {
+            if models.is_empty() {
+                picker.push((Provider::Local, self.cfg.model(Provider::Local)));
+            }
+            picker.extend(models.iter().map(|m| (Provider::Local, m.clone())));
+        }
+        let current = (self.cfg.provider, self.cfg.model(self.cfg.provider));
+        let index = match picker.iter().position(|c| *c == current) {
+            Some(i) => i,
+            None if picker.is_empty() => 0,
+            None => {
+                picker.insert(0, current);
+                0
+            }
+        };
+        let available = |p: Provider| {
+            if p == Provider::Local {
+                self.local_models.is_some()
+            } else {
+                self.cfg.api_key(p).is_some()
+            }
+        };
+        let labels: Vec<String> = picker
+            .iter()
+            .map(|(p, m)| {
+                let mut label = format!("{} · {m}", short_label(*p));
+                if !available(*p) {
+                    label.push_str(if *p == Provider::Local {
+                        " (not running)"
+                    } else {
+                        " (no key)"
+                    });
+                }
+                label
+            })
+            .collect();
+        self.ui.set_model_picker_labels(strings(labels));
+        self.ui.set_model_picker_index(index as i32);
+        self.picker = picker;
+    }
+
+    /// Picked under the result: that provider and model write the next
+    /// result. Saved at once, like the prompt and the language.
+    fn model_picked(&mut self, index: i32) {
+        let Some((provider, model)) = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.picker.get(i).cloned())
+        else {
+            return;
+        };
+        for cfg in [&mut self.cfg, &mut self.draft] {
+            cfg.provider = provider;
+            cfg.provider_settings_mut(provider).model.clone_from(&model);
+        }
+        if let Err(e) = self.cfg.save() {
+            log::warn!("saving settings: {e}");
+        }
+        self.refresh_picker();
+        // The settings page shows the same choice.
+        let shown = Provider::ALL
+            .iter()
+            .position(|&p| p == provider)
+            .unwrap_or(0);
+        self.ui.set_provider_index(shown as i32);
+        self.show_provider_fields();
+    }
+
+    /// Asks the local server which models it has: an answer means it is
+    /// running. In the background; the picker updates when it replies.
+    fn check_local(&mut self) {
+        if self.local_check_running {
+            return;
+        }
+        self.local_check_running = true;
+        let key = self.cfg.api_key(Provider::Local).unwrap_or_default();
+        let base = self.cfg.base_url(Provider::Local);
+        std::thread::spawn(move || {
+            let result = llm::list_models(Provider::Local, &key, &base);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(move |app| {
+                    app.local_check_running = false;
+                    let models = result.ok();
+                    if models != app.local_models {
+                        log::debug!("local server: {models:?}");
+                        app.local_models = models;
+                        app.refresh_picker();
+                    }
+                });
+            });
+        });
+    }
+
+    // ── Settings → Prompts ──
+
+    /// The prompt list on the settings page, from the draft.
+    fn show_prompt_list(&self) {
+        let items: Vec<StandardListViewItem> = self
+            .draft
+            .prompts
+            .iter()
+            .map(|p| StandardListViewItem::from(p.name.as_str()))
+            .collect();
+        self.ui
+            .set_prompt_items(ModelRc::new(VecModel::from(items)));
+    }
+
+    /// Opens prompt `index` in the editor below the list.
+    fn show_prompt_editor(&mut self, index: i32) {
+        let last = self.draft.prompts.len().saturating_sub(1);
+        let i = usize::try_from(index).unwrap_or(0).min(last);
+        let Some(prompt) = self.draft.prompts.get(i) else {
+            return;
+        };
+        self.ui.set_prompt_edit_index(i as i32);
+        self.ui.set_prompt_edit_name(prompt.name.clone().into());
+        self.ui.set_prompt_edit_text(prompt.text.clone().into());
+    }
+
+    /// The editor changed: the draft follows, and the list shows the
+    /// new name as it is typed. A renamed prompt stays the picked one.
+    fn prompt_edited(&mut self) {
+        let Some(i) = usize::try_from(self.ui.get_prompt_edit_index())
+            .ok()
+            .filter(|&i| i < self.draft.prompts.len())
+        else {
+            return;
+        };
+        let name = self.ui.get_prompt_edit_name().to_string();
+        let text = self.ui.get_prompt_edit_text().to_string();
+        let prompt = &mut self.draft.prompts[i];
+        if self.draft.prompt == prompt.name {
+            self.draft.prompt.clone_from(&name);
+        }
+        prompt.name.clone_from(&name);
+        prompt.text = text;
+        let items = self.ui.get_prompt_items();
+        if i < items.row_count() {
+            items.set_row_data(i, StandardListViewItem::from(name.as_str()));
+        }
+    }
+
+    fn prompt_add(&mut self) {
+        let name = self.draft.unused_prompt_name("New prompt");
+        self.draft.prompts.push(Prompt {
+            name,
+            text: String::new(),
+        });
+        self.show_prompt_list();
+        self.show_prompt_editor(self.draft.prompts.len() as i32 - 1);
+    }
+
+    /// Deletes the prompt in the editor. One always stays.
+    fn prompt_delete(&mut self) {
+        let i = usize::try_from(self.ui.get_prompt_edit_index()).unwrap_or(0);
+        if self.draft.prompts.len() < 2 || i >= self.draft.prompts.len() {
+            return;
+        }
+        let gone = self.draft.prompts.remove(i);
+        if self.draft.prompt == gone.name {
+            self.draft.prompt.clone_from(&self.draft.prompts[0].name);
+        }
+        self.show_prompt_list();
+        self.show_prompt_editor(i.min(self.draft.prompts.len() - 1) as i32);
+    }
+
+    /// Puts the built-in prompts back as they came: edited ones get
+    /// their text back, deleted ones return at the end. Prompts of your
+    /// own stay. Discard changes undoes it.
+    fn prompts_restore(&mut self) {
+        for builtin in Prompt::builtins() {
+            match self
+                .draft
+                .prompts
+                .iter_mut()
+                .find(|p| p.name == builtin.name)
+            {
+                Some(p) => p.text = builtin.text,
+                None => self.draft.prompts.push(builtin),
+            }
+        }
+        let i = self.ui.get_prompt_edit_index();
+        self.show_prompt_list();
+        self.show_prompt_editor(i);
+        self.note("Built-in prompts restored. Save to keep them");
+    }
+
+    /// Before saving: every prompt has a name, and no two share one.
+    fn tidy_prompt_names(&mut self) {
+        let picked = self
+            .draft
+            .prompts
+            .iter()
+            .position(|p| p.name == self.draft.prompt);
+        let mut seen: Vec<String> = Vec::new();
+        for i in 0..self.draft.prompts.len() {
+            let mut name = self.draft.prompts[i].name.trim().to_owned();
+            if name.is_empty() {
+                name = "Untitled prompt".to_owned();
+            }
+            if seen.contains(&name) {
+                let base = name.clone();
+                name = (2..)
+                    .map(|n| format!("{base} {n}"))
+                    .find(|c| !seen.contains(c))
+                    .unwrap_or(base);
+            }
+            seen.push(name.clone());
+            self.draft.prompts[i].name = name;
+        }
+        self.draft.prompt = picked
+            .and_then(|i| self.draft.prompts.get(i))
+            .or_else(|| self.draft.prompts.first())
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
     }
 
     // ── Tray and shortcut ──
@@ -988,11 +1325,15 @@ impl App {
     }
 }
 
-/// The send button, named for what it will do in `mode`.
-fn send_label(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Summary => "Summarize",
-        Mode::Cleanup => "Clean up",
-        Mode::Transcript => "Use transcript",
+#[cfg(test)]
+mod tests {
+    use super::grouped;
+
+    #[test]
+    fn groups_thousands() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_234), "1,234");
+        assert_eq!(grouped(1_234_567), "1,234,567");
     }
 }

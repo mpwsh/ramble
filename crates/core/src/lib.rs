@@ -10,6 +10,6 @@ pub mod models;
 pub mod segmenter;
 pub mod session;
 
-pub use config::{Config, HotkeyMode, Mode, Provider, Theme};
+pub use config::{Config, HotkeyMode, Prompt, Provider, Theme};
 pub use error::Error;
 pub use session::{Engine, Event, Sink, State, StopReason};

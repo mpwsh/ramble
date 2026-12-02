@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::Request;
 use super::http::{agent, net_err, read_json};
+use super::{Completion, Request, Usage};
 use crate::Error;
 
 const DEFAULT_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -21,11 +21,11 @@ fn base() -> String {
 }
 const SERVICE: &str = "Gemini";
 
-pub(super) fn complete(req: &Request) -> Result<String, Error> {
+pub(super) fn complete(req: &Request) -> Result<Completion, Error> {
     complete_at(&base(), req)
 }
 
-pub(super) fn complete_at(base: &str, req: &Request) -> Result<String, Error> {
+pub(super) fn complete_at(base: &str, req: &Request) -> Result<Completion, Error> {
     // Accept "models/gemini-…" as listed by the API, or the bare id.
     let model = req.model.trim_start_matches("models/");
     let body = json!({
@@ -49,7 +49,21 @@ pub(super) fn complete_at(base: &str, req: &Request) -> Result<String, Error> {
             "Gemini declined to answer. Run it again, or pick another model.".into(),
         ));
     }
-    Ok(text)
+    Ok(Completion {
+        text,
+        usage: usage_of(&json),
+    })
+}
+
+/// `usageMetadata`: the prompt, and the answer with any thinking.
+fn usage_of(json: &serde_json::Value) -> Option<Usage> {
+    let meta = json.get("usageMetadata")?;
+    let count = |key: &str| meta.get(key).and_then(serde_json::Value::as_u64);
+    Some(Usage {
+        input: count("promptTokenCount")?,
+        output: count("candidatesTokenCount").unwrap_or(0)
+            + count("thoughtsTokenCount").unwrap_or(0),
+    })
 }
 
 /// The first candidate's text parts, joined; thought summaries

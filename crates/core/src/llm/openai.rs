@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::Request;
 use super::http::{agent, net_err, read_json};
+use super::{Completion, Request, Usage};
 use crate::Error;
 use crate::config::Provider;
 
@@ -108,11 +108,11 @@ fn with_key<B>(req: ureq::RequestBuilder<B>, key: &str) -> ureq::RequestBuilder<
     }
 }
 
-pub(super) fn complete(svc: &Service, req: &Request) -> Result<String, Error> {
+pub(super) fn complete(svc: &Service, req: &Request) -> Result<Completion, Error> {
     complete_at(svc, &svc.base(&req.base_url), req)
 }
 
-pub(super) fn complete_at(svc: &Service, base: &str, req: &Request) -> Result<String, Error> {
+pub(super) fn complete_at(svc: &Service, base: &str, req: &Request) -> Result<Completion, Error> {
     match send(svc, base, req, true) {
         // An older or bigger model that does not take the speed-up:
         // ask again with the plain request.
@@ -124,7 +124,7 @@ pub(super) fn complete_at(svc: &Service, base: &str, req: &Request) -> Result<St
     }
 }
 
-fn send(svc: &Service, base: &str, req: &Request, extras: bool) -> Result<String, Error> {
+fn send(svc: &Service, base: &str, req: &Request, extras: bool) -> Result<Completion, Error> {
     let mut body = json!({
         "model": req.model,
         "messages": [
@@ -147,7 +147,18 @@ fn send(svc: &Service, base: &str, req: &Request, extras: bool) -> Result<String
     .send_json(&body)
     .map_err(|e| svc.unreachable(base, e))?;
     let json = read_json(resp, svc.name)?;
-    Ok(text_of(&json))
+    Ok(Completion {
+        text: text_of(&json),
+        usage: usage_of(&json),
+    })
+}
+
+/// `usage.prompt_tokens` / `completion_tokens` (reasoning included).
+fn usage_of(json: &Value) -> Option<Usage> {
+    Some(Usage {
+        input: json.pointer("/usage/prompt_tokens")?.as_u64()?,
+        output: json.pointer("/usage/completion_tokens")?.as_u64()?,
+    })
 }
 
 /// The first choice's message text. A model that thinks out loud in

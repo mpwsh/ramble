@@ -5,8 +5,8 @@
 // settings fields) is `in-out` so main.rs can read it back.
 
 import {
-    Button, CheckBox, ComboBox, GroupBox, HorizontalBox, LineEdit, ScrollView,
-    SpinBox, TextEdit, VerticalBox, Palette,
+    Button, CheckBox, ComboBox, HorizontalBox, LineEdit, ScrollView,
+    SpinBox, StandardListView, TextEdit, VerticalBox, Palette,
 } from "std-widgets.slint";
 import { Icon, IconSet, IconDisplay } from "@lucide";
 
@@ -55,6 +55,13 @@ global Space {
     out property <length> page-top: 12px;
     out property <length> page-bottom: 14px;
     out property <length> label-column: 96px;
+    // From a text box's right edge to where its scrollbar ends: the
+    // box's 12px inset, the 14px bar, and a gap. Buttons inside a text
+    // box keep this far in, clear of the bar.
+    out property <length> scrollbar-room: 30px;
+    // What a text box keeps free at the right of its lines for a 28px
+    // button in its corner, clear of the scrollbar.
+    out property <length> corner-room: 56px;
     // Past this, lines of text get too long to read: the page stops
     // growing and centers.
     out property <length> page-max: 760px;
@@ -160,6 +167,235 @@ component LinkNote inherits HorizontalLayout {
     }
 }
 
+// A link in running text: opens a page, or goes somewhere in the app.
+component TextLink inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    width: link-text.preferred-width + 4px;
+    height: link-text.preferred-height + 4px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    Rectangle {
+        border-radius: 4px;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Palette.accent-background;
+    }
+    link-text := Text {
+        x: 2px;
+        text: root.text;
+        // The style's accent, darkened in light mode to read as text.
+        color: Theme.dark ? Palette.accent-background : Palette.accent-background.darker(0.2);
+        font-size: Type.meta;
+        vertical-alignment: center;
+    }
+    focus := FocusScope {
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// One of the settings page's tabs, in the column on the left.
+component SettingsTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    /// In a row across the top (narrow windows): the mark goes under the
+    /// text instead of beside it, and the text is centered.
+    in property <bool> across;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 6px;
+    background: root.selected ? Palette.alternate-background
+        : touch.has-hover ? Palette.alternate-background.transparentize(0.5) : transparent;
+    animate background { duration: 150ms; easing: ease-out; }
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.clicked(); }
+
+    // The picked tab: a bar of the accent at its leading edge, or under
+    // it in a row.
+    if root.selected && !root.across: Rectangle {
+        x: 0;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: 16px;
+        border-radius: 1.5px;
+        background: Palette.accent-background;
+    }
+    if root.selected && root.across: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 2px;
+        width: 16px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Palette.accent-background;
+    }
+    Text {
+        x: root.across ? 4px : 12px;
+        width: parent.width - (root.across ? 8px : 16px);
+        horizontal-alignment: root.across ? center : left;
+        text: root.text;
+        color: Palette.foreground;
+        font-size: Type.body;
+        font-weight: root.selected ? 600 : 500;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        border-radius: parent.border-radius;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Palette.accent-background;
+    }
+    focus := FocusScope {
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// A text box for the transcript and the result, with room kept free on
+// its right and at its bottom for buttons that sit inside it: the text
+// wraps before the copy button and scrolls clear of Send, where Slint's
+// TextEdit, padded alike on every side, ran text under them.
+component NoteBox inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
+    in property <bool> read-only <=> input.read-only;
+    in property <length> font-size <=> input.font-size;
+    /// For screen readers: "Transcript".
+    in property <string> label;
+    /// Kept free at the right of every line, for buttons in the corner.
+    in property <length> right-room: 0px;
+    /// Kept free under the last line, so it can scroll clear of a button
+    /// at the bottom.
+    in property <length> bottom-room: 0px;
+    callback edited(string);
+    out property <bool> has-focus: input.has-focus;
+
+    property <length> pad: 12px;
+
+    background: Palette.control-background;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Palette.border;
+    forward-focus: input;
+    accessible-role: text-input;
+    accessible-label: root.label;
+    accessible-value: root.text;
+    accessible-placeholder-text: root.placeholder-text;
+    accessible-read-only: root.read-only;
+    accessible-action-set-value(v) => {
+        root.text = v;
+        root.edited(v);
+    }
+
+    ContextMenuArea {
+        Menu {
+            if !root.read-only: MenuItem {
+                title: "Cut";
+                enabled: input.has-selection;
+                activated => { input.cut(); }
+            }
+            MenuItem {
+                title: "Copy";
+                enabled: input.has-selection;
+                activated => { input.copy(); }
+            }
+            if !root.read-only: MenuItem {
+                title: "Paste";
+                activated => { input.paste(); }
+            }
+            MenuItem {
+                title: "Select all";
+                enabled: root.text != "";
+                activated => { input.select-all(); }
+            }
+        }
+
+        scroll := ScrollView {
+            x: root.pad;
+            y: root.pad;
+            width: parent.width - 2 * root.pad;
+            height: parent.height - 2 * root.pad;
+            content-width: self.visible-width;
+            content-height: max(self.visible-height, input.preferred-height + root.bottom-room);
+
+            input := TextInput {
+                // At the left: a narrower child is centered otherwise.
+                x: 0;
+                y: 0;
+                width: scroll.visible-width - root.right-room;
+                // Fills the box, so a click below the last line still
+                // puts the cursor in it.
+                height: max(scroll.visible-height, self.preferred-height);
+                single-line: false;
+                wrap: word-wrap;
+                color: Palette.foreground;
+                selection-background-color: Palette.selection-background;
+                selection-foreground-color: Palette.selection-foreground;
+                page-height: scroll.visible-height;
+                // The box speaks for it.
+                accessible-role: none;
+                edited => { root.edited(self.text); }
+                // Keeps the cursor in view as it moves or text arrives.
+                cursor-position-changed(cpos) => {
+                    if cpos.y + scroll.content-y < 0px {
+                        scroll.content-y = min(0px, -cpos.y);
+                    } else if cpos.y + scroll.content-y > scroll.visible-height - 20px {
+                        scroll.content-y = min(0px,
+                            max(scroll.visible-height - scroll.content-height,
+                                scroll.visible-height - cpos.y - 20px));
+                    }
+                }
+            }
+        }
+    }
+
+    if root.text == "": Text {
+        x: root.pad;
+        y: root.pad;
+        width: parent.width - 2 * root.pad - root.right-room;
+        text: root.placeholder-text;
+        font-size: input.font-size;
+        color: Palette.foreground;
+        opacity: 0.6;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+
+    // Focus: the accent along the bottom edge, as the other fields show it.
+    if input.has-focus: Rectangle {
+        x: root.border-radius;
+        y: parent.height - self.height;
+        width: parent.width - 2 * root.border-radius;
+        height: 2px;
+        border-radius: 1px;
+        background: Palette.accent-background;
+    }
+
+    @children
+}
+
 // A label above a field.
 component Label inherits Text {
     color: Palette.foreground;
@@ -220,6 +456,8 @@ component IconButton inherits Rectangle {
 // Copies the result: a clipboard that turns into a check for a moment
 // once it has, so the copy is seen as well as done.
 component CopyButton inherits Rectangle {
+    /// What it copies, for screen readers: "Copy result".
+    in property <string> label: "Copy result";
     in property <bool> enabled: true;
     callback clicked();
     property <bool> copied;
@@ -234,7 +472,7 @@ component CopyButton inherits Rectangle {
     opacity: root.enabled ? 1.0 : 0.4;
     animate background { duration: 150ms; easing: ease-out; }
     accessible-role: button;
-    accessible-label: root.copied ? "Copied" : "Copy result";
+    accessible-label: root.copied ? "Copied" : root.label;
     accessible-enabled: root.enabled;
     accessible-action-default => { root.copy(); }
 
@@ -621,14 +859,21 @@ export component MainWindow inherits Window {
     in property <string> hotkey-hint;
     in-out property <string> transcript;
     in-out property <string> result;
-    /// The send button, named for the output mode: "Summarize".
-    in property <string> send-label: "Summarize";
 
-    // ── Output options on the main page ──
-    in property <[string]> mode-labels: ["Summary", "Clean text", "Transcript only"];
-    in-out property <int> mode-index;
+    // ── Prompt and language on the main page ──
+    in property <[string]> prompt-labels: ["Summary", "Clean text"];
+    in-out property <int> prompt-index;
     in property <[string]> language-labels: ["Same as spoken"];
     in-out property <int> language-index;
+
+    // ── Under the result: the model, and what the last result took ──
+    /// "Anthropic · claude-haiku-5-5": the models that can run now.
+    in property <[string]> model-picker-labels;
+    in-out property <int> model-picker-index;
+    /// "412 in · 96 out", or empty.
+    in property <string> usage;
+    /// Every result's tokens since Ramble started: "Total: 18,402 tokens".
+    in property <string> total-usage;
 
     // ── Settings ──
     in-out property <bool> settings-open;
@@ -664,8 +909,19 @@ export component MainWindow inherits Window {
     in-out property <int> theme-index;
     /// Why the shortcut was refused; shown under it.
     in property <string> shortcut-error;
-    in-out property <string> instructions;
     in-out property <bool> auto-copy: true;
+    /// Settings → Prompts.
+    in-out property <string> vocabulary;
+    in property <[StandardListViewItem]> prompt-items;
+    in-out property <int> prompt-edit-index;
+    in-out property <string> prompt-edit-name;
+    in-out property <string> prompt-edit-text;
+    /// The settings tab shown: 0 General, 1 Recording, 2 Prompts, 3 Models.
+    in-out property <int> settings-tab;
+    property <[string]> settings-tabs: ["General", "Recording", "Prompts", "Models"];
+    /// Too narrow for a column of tabs beside the settings: they run
+    /// across the top instead.
+    property <bool> narrow-settings: root.width < 540px;
     in-out property <bool> start-in-tray;
     in property <string> speech-model-name: "Parakeet TDT 0.6B v3";
     in property <bool> speech-model-ready;
@@ -681,7 +937,17 @@ export component MainWindow inherits Window {
     callback stop-clicked();
     callback send-clicked();
     callback copy-result();
+    callback copy-transcript();
     callback quick-options-changed();
+    callback model-picked(int);
+    /// "Set up a model", when none can run: Settings → Models.
+    callback open-model-settings();
+    callback prompt-edit-selected(int);
+    /// The name or the instructions of the prompt being edited changed.
+    callback prompt-edited();
+    callback prompt-add();
+    callback prompt-delete();
+    callback prompts-restore();
     callback settings-opened();
     callback provider-switched(int);
     callback fetch-models();
@@ -719,7 +985,14 @@ export component MainWindow inherits Window {
     /// arriving in it: before, after, and while paused.
     property <bool> transcript-editable: phase == Phase.idle || phase == Phase.paused;
 
+    // Placed, not laid out by the window: the settings page changes its
+    // layout with the window's width, and the window must not size
+    // itself from that layout in turn. Its size limits are set above.
     VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
         if root.custom-titlebar: TitleBar {
             recording: root.phase == Phase.listening;
             drag-window => { root.drag-window(); }
@@ -811,11 +1084,11 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: Space.tight;
-                        Label { text: "Output"; }
+                        Label { text: "Prompt"; }
                         ComboBox {
-                            model: root.mode-labels;
-                            current-index <=> root.mode-index;
-                            accessible-label: "Output";
+                            model: root.prompt-labels;
+                            current-index <=> root.prompt-index;
+                            accessible-label: "Prompt";
                             selected => { root.quick-options-changed(); }
                         }
                     }
@@ -841,22 +1114,31 @@ export component MainWindow inherits Window {
                     }
                     // Send lives in the transcript's own corner: it acts on
                     // this text, as it stands.
-                    Rectangle {
+                    // Copy in the top corner and Send in the bottom one, both
+                    // clear of the scrollbar; the text keeps out of their way.
+                    NoteBox {
                         vertical-stretch: 1;
-                        TextEdit {
-                            width: 100%;
-                            height: 100%;
-                            text <=> root.transcript;
-                            accessible-label: "Transcript";
-                            read-only: !root.transcript-editable;
-                            wrap: word-wrap;
-                            font-size: Type.body;
-                            placeholder-text: "What you say appears here as you talk";
+                        text <=> root.transcript;
+                        label: "Transcript";
+                        read-only: !root.transcript-editable;
+                        font-size: Type.body;
+                        placeholder-text: "What you say appears here as you talk";
+                        // Clear of Send as well as the copy button.
+                        right-room: max(Space.corner-room, send.width + Space.scrollbar-room - 4px);
+                        bottom-room: 44px;
+                        CopyButton {
+                            x: parent.width - self.width - Space.scrollbar-room;
+                            y: Space.row;
+                            width: 28px;
+                            height: 28px;
+                            label: "Copy transcript";
+                            enabled: root.transcript != "";
+                            clicked => { root.copy-transcript(); }
                         }
                         send := Button {
-                            x: parent.width - self.width - Space.row;
+                            x: parent.width - self.width - Space.scrollbar-room;
                             y: parent.height - self.height - Space.row;
-                            text: root.send-label;
+                            text: "Send";
                             primary: true;
                             enabled: !root.busy && root.transcript != "";
                             clicked => { root.send-clicked(); }
@@ -868,22 +1150,60 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1.4;
                     spacing: Space.tight;
                     Label { text: "Result"; }
-                    Rectangle {
+                    NoteBox {
                         vertical-stretch: 1;
-                        TextEdit {
-                            width: 100%;
-                            height: 100%;
-                            text <=> root.result;
-                            accessible-label: "Result";
-                            wrap: word-wrap;
-                            font-size: Type.reading;
-                            placeholder-text: "The result appears here when you send the transcript";
-                        }
+                        text <=> root.result;
+                        label: "Result";
+                        font-size: Type.reading;
+                        placeholder-text: "The result appears here when you send the transcript";
+                        right-room: Space.corner-room;
                         CopyButton {
-                            x: parent.width - self.width - Space.row;
+                            x: parent.width - self.width - Space.scrollbar-room;
                             y: Space.row;
+                            width: 28px;
+                            height: 28px;
                             enabled: root.result != "";
                             clicked => { root.copy-result(); }
+                        }
+                    }
+                    // Which model writes it, changed in place, and what the
+                    // last result took.
+                    HorizontalLayout {
+                        spacing: Space.row;
+                        // A steady width whatever is beside it; narrower only
+                        // when the window is.
+                        if root.model-picker-labels.length > 0: ComboBox {
+                            horizontal-stretch: 0;
+                            preferred-width: 300px;
+                            min-width: 180px;
+                            model: root.model-picker-labels;
+                            current-index <=> root.model-picker-index;
+                            accessible-label: "Summary model";
+                            selected => { root.model-picked(self.current-index); }
+                        }
+                        if root.model-picker-labels.length == 0: VerticalLayout {
+                            alignment: center;
+                            TextLink {
+                                text: "Set up a model to send the transcript to";
+                                clicked => { root.open-model-settings(); }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        // This result's tokens, and every result's since start.
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            if root.usage != "": Label {
+                                text: root.usage;
+                                horizontal-alignment: right;
+                                // Plex Mono: the counts line up from one result to the next.
+                                font-family: Type.mono;
+                            }
+                            if root.total-usage != "": Label {
+                                text: root.total-usage;
+                                horizontal-alignment: right;
+                                font-family: Type.mono;
+                            }
                         }
                     }
                 }
@@ -922,28 +1242,61 @@ export component MainWindow inherits Window {
                 Rectangle { horizontal-stretch: 1; }
             }
 
-            // The page scrolls; while more is below, the bottom edge
-            // fades and a button offers to go on.
-            Rectangle {
-                vertical-stretch: 1;
-                settings-scroll := ScrollView {
-                    width: parent.width;
-                    height: parent.height;
-                    HorizontalLayout {
-                        Rectangle { horizontal-stretch: 1; }
-                        VerticalLayout {
-                            horizontal-stretch: 1000;
-                            max-width: Space.page-max;
-                            alignment: start;
-                            padding-left: Space.page-x;
-                            padding-right: Space.page-x;
-                            padding-top: Space.row;
-                            padding-bottom: Space.page-bottom;
-                            spacing: Space.group;
+            if root.narrow-settings: HorizontalLayout {
+                padding-left: Space.page-x;
+                padding-right: Space.page-x;
+                padding-bottom: Space.tight;
+                spacing: 2px;
+                accessible-role: tab-list;
+                for tab[i] in root.settings-tabs: SettingsTab {
+                    horizontal-stretch: 1;
+                    across: true;
+                    text: tab;
+                    selected: root.settings-tab == i;
+                    clicked => {
+                        root.settings-tab = i;
+                        settings-scroll.content-y = 0;
+                    }
+                }
+            }
 
-                            GroupBox {
-                                title: "General";
-                                VerticalLayout {
+            // Tabs on the left; the picked tab's page scrolls on the
+            // right. While more is below, its bottom edge fades and a
+            // button offers to go on.
+            HorizontalLayout {
+                vertical-stretch: 1;
+                Rectangle { horizontal-stretch: 1; }
+                HorizontalLayout {
+                    horizontal-stretch: 1000;
+                    max-width: Space.page-max;
+                    padding-left: Space.page-x;
+                    spacing: Space.group;
+                    if !root.narrow-settings: VerticalLayout {
+                        width: 112px;
+                        padding-top: Space.row;
+                        spacing: 2px;
+                        alignment: start;
+                        accessible-role: tab-list;
+                        for tab[i] in root.settings-tabs: SettingsTab {
+                            text: tab;
+                            selected: root.settings-tab == i;
+                            clicked => {
+                                root.settings-tab = i;
+                                settings-scroll.content-y = 0;
+                            }
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        settings-scroll := ScrollView {
+                            width: parent.width;
+                            height: parent.height;
+                            VerticalLayout {
+                                alignment: start;
+                                padding-right: Space.page-x;
+                                padding-top: Space.row;
+                                padding-bottom: Space.page-bottom;
+                                if root.settings-tab == 0: VerticalLayout {
                                     spacing: Space.row;
                                     HorizontalLayout {
                                         spacing: Space.row;
@@ -955,16 +1308,33 @@ export component MainWindow inherits Window {
                                             accessible-label: "Theme";
                                         }
                                     }
+                                    VerticalLayout {
+                                        spacing: Space.tight;
+                                        CheckBox {
+                                            text: "Send the transcript automatically";
+                                            checked <=> root.auto-send;
+                                        }
+                                        // Under the checkbox's text, not its box, so it
+                                        // reads as part of the option.
+                                        HorizontalLayout {
+                                            padding-left: 30px;
+                                            Label {
+                                                text: "When recording stops: by Stop, the shortcut or silence";
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    CheckBox {
+                                        text: "Copy the result automatically";
+                                        checked <=> root.auto-copy;
+                                    }
                                     CheckBox {
                                         text: "Start hidden in the tray";
                                         checked <=> root.start-in-tray;
                                     }
                                 }
-                            }
 
-                            GroupBox {
-                                title: "Recording";
-                                VerticalLayout {
+                                if root.settings-tab == 1: VerticalLayout {
                                     spacing: Space.row;
                                     HorizontalLayout {
                                         spacing: Space.row;
@@ -1023,44 +1393,106 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                            }
 
-                            GroupBox {
-                                title: "Output";
-                                VerticalLayout {
-                                    spacing: Space.row;
+                                if root.settings-tab == 2: VerticalLayout {
+                                    spacing: Space.group;
                                     VerticalLayout {
                                         spacing: Space.tight;
-                                        Label { text: "Style and vocabulary"; }
-                                        TextEdit {
-                                            height: 88px;
-                                            text <=> root.instructions;
-                                            accessible-label: "Style and vocabulary";
-                                            wrap: word-wrap;
-                                            placeholder-text: "e.g. Use bullet points. Terms I use: LiteLLM, Kubernetes, kubectl.";
-                                        }
-                                    }
-                                    CheckBox {
-                                        text: "Copy the result automatically";
-                                        checked <=> root.auto-copy;
-                                    }
-                                    VerticalLayout {
-                                        spacing: Space.tight;
-                                        CheckBox {
-                                            text: "Send the transcript automatically";
-                                            checked <=> root.auto-send;
-                                        }
+                                        SubHeading { text: "Vocabulary"; }
                                         Label {
-                                            text: "When recording stops: Stop, releasing the shortcut, or the silence time";
+                                            text: "Words the speech model gets wrong, spelled the way you want them. Every prompt uses this list";
                                             wrap: word-wrap;
+                                        }
+                                        TextEdit {
+                                            height: 64px;
+                                            text <=> root.vocabulary;
+                                            accessible-label: "Vocabulary";
+                                            wrap: word-wrap;
+                                            placeholder-text: "LiteLLM, Kubernetes, kubectl, Slint";
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: Space.row;
+                                        VerticalLayout {
+                                            spacing: Space.tight;
+                                            SubHeading { text: "Prompts"; }
+                                            Label {
+                                                text: "What to make of what you said. Pick one on the record page";
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        // Framed, so the list reads as one box, like the fields.
+                                        Rectangle {
+                                            height: 168px;
+                                            border-width: 1px;
+                                            border-color: Palette.border;
+                                            border-radius: 6px;
+                                            clip: true;
+                                            prompt-list := StandardListView {
+                                                width: 100%;
+                                                height: 100%;
+                                                model: root.prompt-items;
+                                                current-item-changed(index) => { root.prompt-edit-selected(index); }
+                                                // Follows the editor, one way: set-current-item
+                                                // scrolls the prompt into view, but only when it
+                                                // is not the current item already, so the list
+                                                // starts with none and is told which.
+                                                property <int> open-prompt: root.prompt-edit-index;
+                                                changed open-prompt => { self.set-current-item(self.open-prompt); }
+                                            }
+                                            // When the tab opens, once the list is laid out: before
+                                            // that its rows have no height to scroll by.
+                                            Timer {
+                                                interval: 1ms;
+                                                triggered => {
+                                                    prompt-list.set-current-item(prompt-list.open-prompt);
+                                                    self.running = false;
+                                                }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: Space.row;
+                                            Button {
+                                                text: "Add prompt";
+                                                clicked => { root.prompt-add(); }
+                                            }
+                                            Button {
+                                                text: "Delete";
+                                                // One prompt always stays: the record page needs one.
+                                                enabled: root.prompt-items.length > 1;
+                                                clicked => { root.prompt-delete(); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            Button {
+                                                text: "Restore built-in prompts";
+                                                clicked => { root.prompts-restore(); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: Space.tight;
+                                            Label { text: "Name"; }
+                                            LineEdit {
+                                                text <=> root.prompt-edit-name;
+                                                accessible-label: "Prompt name";
+                                                edited => { root.prompt-edited(); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: Space.tight;
+                                            Label { text: "Instructions"; }
+                                            TextEdit {
+                                                height: 168px;
+                                                text <=> root.prompt-edit-text;
+                                                accessible-label: "Prompt instructions";
+                                                wrap: word-wrap;
+                                                placeholder-text: "Write it as …, in bullet points, under 100 words";
+                                                edited => { root.prompt-edited(); }
+                                            }
                                         }
                                     }
                                 }
-                            }
 
-                            GroupBox {
-                                title: "Models";
-                                VerticalLayout {
+                                if root.settings-tab == 3: VerticalLayout {
                                     spacing: Space.group;
 
                                     // Summary: a service on the internet, with a key.
@@ -1210,28 +1642,28 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                }
-                if settings-scroll.content-height + settings-scroll.content-y
-                    > settings-scroll.visible-height + 4px: Rectangle {
-                    y: parent.height - self.height;
-                    height: 48px;
-                    background: @linear-gradient(180deg,
-                        Palette.background.transparentize(1) 0%,
-                        Palette.background 85%);
-                    IconButton {
-                        y: parent.height - self.height - 6px;
-                        icon: IconSet.ChevronDown;
-                        label: "Show more settings";
-                        raised: true;
-                        clicked => {
-                            settings-scroll.content-y = max(
-                                settings-scroll.visible-height - settings-scroll.content-height,
-                                settings-scroll.content-y - settings-scroll.visible-height * 0.8);
+                        if settings-scroll.content-height + settings-scroll.content-y
+                            > settings-scroll.visible-height + 4px: Rectangle {
+                            y: parent.height - self.height;
+                            height: 48px;
+                            background: @linear-gradient(180deg,
+                                Palette.background.transparentize(1) 0%,
+                                Palette.background 85%);
+                            IconButton {
+                                y: parent.height - self.height - 6px;
+                                icon: IconSet.ChevronDown;
+                                label: "Show more settings";
+                                raised: true;
+                                clicked => {
+                                    settings-scroll.content-y = max(
+                                        settings-scroll.visible-height - settings-scroll.content-height,
+                                        settings-scroll.content-y - settings-scroll.visible-height * 0.8);
+                                }
+                            }
                         }
                     }
                 }
+                Rectangle { horizontal-stretch: 1; }
             }
 
             // Outside the scroll area: Save is always on screen.

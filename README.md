@@ -104,47 +104,62 @@ translation and at keeping your terms exactly as you said them.
 - **Stop** (the square button) ends the recording.
 - **Silence**: after 10 seconds without speech, recording stops by
   itself (Settings → Recording).
-- **Send the transcript automatically** (Settings → Output, on by
+- **Send the transcript automatically** (Settings → General, on by
   default) sends the transcript to the model whenever recording stops:
   Stop, letting go of the shortcut, or the silence timeout. Pause never
-  sends. With *Copy the result automatically* on as well, you talk, stop
-  and paste.
-- **Summarize**, in the transcript's corner, sends the transcript as it
-  stands in the window. It is named for what the model will do:
-  *Summarize*, *Clean up* or *Use transcript*. The clipboard button in
-  the result's corner copies the result.
-- **What you get**: the picker on the record page chooses *Summary*,
-  *Clean text* (everything you said, tidied) or *Transcript only*. The
-  language picker beside it keeps the language you spoke or translates.
-- **Theme** (Settings → General): Light, Dark or *Same as the system*.
+  sends. With *Copy the result automatically*, just below it, on as
+  well, you talk, stop and paste.
+- **Send**, in the transcript's corner, sends the transcript as it
+  stands in the window. To get something else from the same words, pick
+  another prompt and press Send again.
+- **Prompt** and **Language**, on the record page: the prompt says what
+  to make of what you said (see below), and the language keeps the one
+  you spoke or translates.
+- **Copy**: the clipboard buttons beside *Transcript* and *Result* copy
+  that box.
+- **Model**, under the result: picks who writes the next result. It
+  lists each service you have a key for, at the model chosen in
+  Settings, and every model on your local server while it is running
+  (Ramble looks for it at startup, after you save settings, and every
+  30 seconds). Beside it: the tokens the last result took, as the
+  service counted them, and the total for every result since Ramble
+  started (it starts at zero each time).
+- **Settings** has four tabs: General, Recording, Prompts and Models.
+  **Theme** (General) is Light, Dark or *Same as the system*.
 - Closing the window hides Ramble in the tray. Quit is in the tray menu.
 
 Settings are kept in `config.toml` in your config folder; Settings shows
 the path after you save. API keys are stored there in plain text,
 readable only by your account.
 
-## Style and vocabulary
+## Prompts and vocabulary
 
-Settings → Output → *Style and vocabulary* is added to every request:
-how you want the result written, and the words the transcription tends
-to get wrong. Name your terms there and the model fixes them, so
-"Light Telem" comes back as LiteLLM. For example, to turn a ramble into
-tasks for a coding agent:
+Settings → Prompts holds both.
+
+**Vocabulary** is one list of words the speech model gets wrong,
+spelled the way you want them: `LiteLLM, Kubernetes, kubectl`. It goes
+with every prompt, so "Light Telem" comes back as LiteLLM whichever you
+pick.
+
+**Prompts** say what to make of what you said. Ramble comes with
+*Summary*, *Clean text* (everything you said, tidied, nothing cut),
+*Agent tasks*, *Meeting notes*, *Message* and *Commit message*. Edit
+them, add your own, delete what you don't use; *Restore built-in
+prompts* puts the originals back and keeps yours. Write a prompt as you
+would ask a person:
 
 ```
-Terms I use: LiteLLM, Kubernetes, kubectl, Slint, Rust, Ollama, GitHub Actions. Fix anything that sounds like them.
-
-When I give work, write:
-- Context: one or two sentences on what this is about and why.
-- Tasks: one change per bullet, starting with a verb.
-- Don't change: anything I said to keep as is.
-- Questions: anything I asked rather than asked for.
-
-When I correct myself, keep only the final version. Keep file names, settings, flags and error messages exactly as I said them, in backticks. Mark anything unclear with (?).
+Write it as my standup update: Yesterday, Today, Blockers. One line each, no names.
 ```
 
-[More examples](docs/instructions.md): meeting notes, messages,
-commit messages, journaling and mixed English and Spanish.
+Ramble already asks every prompt to be written as you, in the first
+person, in the language you picked, without a title or a preamble, so
+a prompt only needs to say what it is for. [More examples and
+tips](docs/instructions.md).
+
+Settings from before prompts carry over: the old output mode becomes
+the picked prompt, and old *Style and vocabulary* text becomes a prompt
+called *My instructions*, on top of the task it was used with.
 
 ## Build from source
 
@@ -197,7 +212,7 @@ release.
 | `crates/core/examples/transcribe_wav.rs` | Runs a WAV file through the same path as the mic, for testing without talking |
 | `crates/desktop` | The Slint window, tray and global shortcut |
 | `packaging/` | `Ramble.app` (macOS) and the `.desktop` entry (Linux) |
-| `docs/instructions.md` | Examples for *Style and vocabulary* |
+| `docs/instructions.md` | Examples and tips for prompts |
 
 The engine has no UI on purpose: a LAN server for a phone app will sit
 on top of `ramble-core` the same way the desktop app does.

@@ -82,8 +82,14 @@ pub enum Event {
         /// Whether any speech was transcribed in the whole session.
         heard_speech: bool,
     },
-    /// The summary / cleaned text / transcript, ready to copy.
-    Result(String),
+    /// What the model made of the transcript, ready to copy, and the
+    /// tokens it took when the provider said.
+    Result {
+        /// The text.
+        text: String,
+        /// Tokens in and out.
+        usage: Option<llm::Usage>,
+    },
     /// A model download moved on: "Downloading the speech model, part 1
     /// of 4: 120 of 622 MB".
     ModelProgress(String),
@@ -630,24 +636,20 @@ impl Controller {
             return;
         }
         match llm::Request::from_config(cfg, transcript) {
-            Ok(None) => {
-                self.emit(Event::Status("Done".into()));
-                self.emit(Event::Result(transcript.trim().to_owned()));
-            }
-            Ok(Some(req)) => {
+            Ok(req) => {
                 self.emit(Event::State(State::Summarizing));
                 self.emit(Event::Status(format!("Asking {}…", req.model)));
                 let started = Instant::now();
                 match req.run() {
-                    Ok(text) => {
+                    Ok(llm::Completion { text, usage }) => {
                         // Status first: the UI adds "copied" to it when
-                        // the result goes to the clipboard.
+                        // the result goes to the clipboard. The model is
+                        // named under the result.
                         self.emit(Event::Status(format!(
-                            "Done · {} · {:.1} s",
-                            req.model,
+                            "Done in {:.1} s",
                             started.elapsed().as_secs_f32()
                         )));
-                        self.emit(Event::Result(text));
+                        self.emit(Event::Result { text, usage });
                     }
                     Err(e) => self.emit(Event::Error(e.to_string())),
                 }

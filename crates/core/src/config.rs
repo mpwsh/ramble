@@ -102,30 +102,75 @@ impl Provider {
     }
 }
 
-/// What the LLM does with the transcript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    /// A short summary of what was said.
-    #[default]
-    Summary,
-    /// Everything that was said, tidied into readable text.
-    Cleanup,
-    /// The raw transcript; the LLM is not called.
-    Transcript,
+/// A saved prompt: what the summary model makes of the transcript.
+/// The record page picks one; Settings → Prompts edits them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prompt {
+    /// Shown in the picker.
+    pub name: String,
+    /// The instructions, in plain words, as to a person.
+    pub text: String,
 }
 
-impl Mode {
-    /// Every mode, in the order the record page lists them.
-    pub const ALL: [Mode; 3] = [Mode::Summary, Mode::Cleanup, Mode::Transcript];
-
-    /// The name the record page shows.
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::Summary => "Summary",
-            Mode::Cleanup => "Clean text",
-            Mode::Transcript => "Transcript only",
+impl Prompt {
+    fn new(name: &str, text: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            text: text.to_owned(),
         }
+    }
+
+    /// The prompts Ramble comes with, in the order it lists them.
+    /// Settings → Prompts → Restore puts these back.
+    pub fn builtins() -> Vec<Prompt> {
+        vec![
+            Prompt::new(
+                "Summary",
+                "Turn it into my own concise notes: the main points, decisions, questions \
+                 and to-dos, in the order they came up. Leave out filler, repetition and \
+                 false starts.",
+            ),
+            Prompt::new(
+                "Clean text",
+                "Turn it into what I would have typed: keep everything I meant, drop filler \
+                 words, false starts and repetition, fix the punctuation, and split it into \
+                 paragraphs.",
+            ),
+            Prompt::new(
+                "Agent tasks",
+                "Write it as work for a coding agent:\n\
+                 - Context: one or two sentences on what this is about and why.\n\
+                 - Tasks: one change per bullet, starting with a verb. Keep any detail I \
+                 gave about how, or how to know it's done.\n\
+                 - Don't change: anything I said to keep as is.\n\
+                 - Questions: anything I asked rather than asked for.\n\
+                 When I correct myself, keep only the final version. Keep file names, \
+                 settings, flags, versions and error messages exactly as I said them, in \
+                 backticks. Don't add tasks I didn't mention; mark unclear ones with (?). \
+                 Leave out any section that would be empty.",
+            ),
+            Prompt::new(
+                "Meeting notes",
+                "Write it as meeting notes:\n\
+                 - Decisions: what we agreed.\n\
+                 - Actions: who does what, by when, one per line, owner first.\n\
+                 - Open: what is still undecided.\n\
+                 Use people's names as I said them. Don't guess a date or an owner I \
+                 didn't say; write \"(no owner)\" or \"(no date)\".",
+            ),
+            Prompt::new(
+                "Message",
+                "Write it as a message from me, ready to send: a short greeting, then the \
+                 point in the first sentence. Friendly and plain. Under 120 words unless I \
+                 list several things, then use bullets.",
+            ),
+            Prompt::new(
+                "Commit message",
+                "Write a commit message: a subject line under 60 characters in the \
+                 imperative (\"Add …\", \"Fix …\"), a blank line, then what changed and \
+                 why in short lines. Code names in backticks.",
+            ),
+        ]
     }
 }
 
@@ -215,12 +260,23 @@ pub struct Config {
     pub deepseek: ProviderSettings,
     /// The local server, its model, and a key if it wants one.
     pub local: ProviderSettings,
-    /// What to make of the transcript.
-    pub mode: Mode,
+    /// The saved prompts. Never empty once loaded.
+    pub prompts: Vec<Prompt>,
+    /// The name of the prompt the record page has picked.
+    pub prompt: String,
+    /// Words the speech model gets wrong, spelled right: added to every
+    /// prompt ("LiteLLM, Kubernetes, kubectl").
+    pub vocabulary: String,
     /// Empty: keep the language that was spoken.
     pub translate_to: String,
-    /// Extra instructions appended to the prompt ("use bullet points").
-    pub instructions: String,
+    /// Before prompts (0.1): "summary", "cleanup" or "transcript".
+    /// Read once by [`Config::migrate`], never written.
+    #[serde(rename = "mode", skip_serializing)]
+    pub(crate) legacy_mode: String,
+    /// Before prompts (0.1): extra instructions for every request.
+    /// Read once by [`Config::migrate`], never written.
+    #[serde(rename = "instructions", skip_serializing)]
+    pub(crate) legacy_instructions: String,
     /// Recording stops by itself after this long without speech.
     pub silence_stop_secs: u32,
     /// Input device by name; empty is the system default.
@@ -266,9 +322,12 @@ impl Default for Config {
                 base_url: Provider::Local.default_base_url().into(),
                 ..ProviderSettings::default()
             },
-            mode: Mode::Summary,
+            prompts: Prompt::builtins(),
+            prompt: "Summary".into(),
+            vocabulary: String::new(),
             translate_to: String::new(),
-            instructions: String::new(),
+            legacy_mode: String::new(),
+            legacy_instructions: String::new(),
             silence_stop_secs: 10,
             input_device: String::new(),
             auto_copy: true,
@@ -297,14 +356,76 @@ impl Config {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        match toml::from_str(&text) {
-            Ok(cfg) => cfg,
+        match toml::from_str::<Self>(&text) {
+            Ok(mut cfg) => {
+                cfg.migrate();
+                cfg
+            }
             Err(e) => {
                 log::warn!("{}: {e}; starting from defaults", path.display());
                 let _ = std::fs::rename(&path, path.with_extension("toml.bad"));
                 Self::default()
             }
         }
+    }
+
+    /// Brings a file from before prompts up to date, and makes sure a
+    /// prompt is picked. The old instructions are kept as a prompt of
+    /// their own ("My instructions"), on top of the task they were used
+    /// with, and picked, so the next result reads as the last one did.
+    pub fn migrate(&mut self) {
+        if self.prompts.is_empty() {
+            self.prompts = Prompt::builtins();
+        }
+        let mode = std::mem::take(&mut self.legacy_mode);
+        let instructions = std::mem::take(&mut self.legacy_instructions);
+        if !mode.is_empty() || !instructions.trim().is_empty() {
+            let base = if mode == "cleanup" {
+                "Clean text"
+            } else {
+                "Summary"
+            };
+            self.prompt = base.to_owned();
+            if !instructions.trim().is_empty() {
+                let task = self.prompt_named(base).map(|p| p.text.clone());
+                let name = self.unused_prompt_name("My instructions");
+                self.prompts.push(Prompt {
+                    name: name.clone(),
+                    text: match task {
+                        Some(task) => format!("{task}\n\n{}", instructions.trim()),
+                        None => instructions.trim().to_owned(),
+                    },
+                });
+                self.prompt = name;
+            }
+        }
+        if self.prompt_named(&self.prompt).is_none() {
+            self.prompt = self.prompts[0].name.clone();
+        }
+    }
+
+    /// The prompt called `name`, if there is one.
+    pub fn prompt_named(&self, name: &str) -> Option<&Prompt> {
+        self.prompts.iter().find(|p| p.name == name)
+    }
+
+    /// The picked prompt's instructions (the first prompt's, if the
+    /// picked one is gone; empty if there are none).
+    pub fn prompt_text(&self) -> &str {
+        self.prompt_named(&self.prompt)
+            .or_else(|| self.prompts.first())
+            .map_or("", |p| p.text.as_str())
+    }
+
+    /// `name`, or `name 2`, `name 3`… whichever no prompt has yet.
+    pub fn unused_prompt_name(&self, name: &str) -> String {
+        if self.prompt_named(name).is_none() {
+            return name.to_owned();
+        }
+        (2..)
+            .map(|n| format!("{name} {n}"))
+            .find(|candidate| self.prompt_named(candidate).is_none())
+            .unwrap_or_else(|| name.to_owned())
     }
 
     /// Writes the settings file, replacing it in one step.
@@ -409,7 +530,7 @@ mod tests {
     fn round_trips_through_toml() {
         let mut cfg = Config {
             provider: Provider::Google,
-            mode: Mode::Cleanup,
+            prompt: "Clean text".into(),
             translate_to: "Spanish".into(),
             ..Config::default()
         };
@@ -418,7 +539,8 @@ mod tests {
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.provider, Provider::Google);
         assert_eq!(back.google.model, "gemini-4-argon");
-        assert_eq!(back.mode, Mode::Cleanup);
+        assert_eq!(back.prompt, "Clean text");
+        assert_eq!(back.prompts, Prompt::builtins());
         assert_eq!(back.translate_to, "Spanish");
     }
 
@@ -438,6 +560,53 @@ mod tests {
         let back: Config = toml::from_str(old).unwrap();
         assert!(back.auto_send);
         assert_eq!(back.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn old_instructions_become_a_prompt_of_their_own() {
+        let old =
+            "mode = \"summary\"\ninstructions = \"Use bullet points. LiteLLM, not Light Telem.\"\n";
+        let mut cfg: Config = toml::from_str(old).unwrap();
+        cfg.migrate();
+        assert_eq!(cfg.prompt, "My instructions");
+        let text = cfg.prompt_text();
+        assert!(
+            text.starts_with("Turn it into my own concise notes"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("Use bullet points. LiteLLM, not Light Telem."),
+            "{text}"
+        );
+        // Built-ins are all still there, before it.
+        assert_eq!(cfg.prompts.len(), Prompt::builtins().len() + 1);
+        // Read once, never written back.
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!saved.contains("instructions ="), "{saved}");
+        assert!(!saved.contains("\nmode ="), "{saved}");
+    }
+
+    #[test]
+    fn old_clean_up_mode_picks_clean_text() {
+        let mut cfg: Config = toml::from_str("mode = \"cleanup\"\n").unwrap();
+        cfg.migrate();
+        assert_eq!(cfg.prompt, "Clean text");
+        // Transcript only is gone: it falls back to Summary.
+        let mut cfg: Config = toml::from_str("mode = \"transcript\"\n").unwrap();
+        cfg.migrate();
+        assert_eq!(cfg.prompt, "Summary");
+    }
+
+    #[test]
+    fn a_deleted_pick_falls_back_to_the_first_prompt() {
+        let mut cfg = Config {
+            prompt: "Gone".into(),
+            ..Config::default()
+        };
+        cfg.migrate();
+        assert_eq!(cfg.prompt, "Summary");
+        assert_eq!(cfg.unused_prompt_name("Summary"), "Summary 2");
+        assert_eq!(cfg.unused_prompt_name("New prompt"), "New prompt");
     }
 
     #[test]

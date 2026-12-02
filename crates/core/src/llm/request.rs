@@ -2,7 +2,26 @@
 
 use super::{anthropic, google, openai, prompt};
 use crate::Error;
-use crate::config::{Config, Mode, Provider};
+use crate::config::{Config, Provider};
+
+/// Tokens one request used, as the provider counted them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    /// The prompt and the transcript.
+    pub input: u64,
+    /// The answer, thinking included where the provider counts it.
+    pub output: u64,
+}
+
+/// What came back: the text, and the tokens it took when the provider
+/// said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    /// The answer, trimmed.
+    pub text: String,
+    /// `None` when the provider did not report it.
+    pub usage: Option<Usage>,
+}
 
 /// One request's worth of settings, copied out of [`Config`] so the
 /// worker thread never holds the config.
@@ -23,16 +42,13 @@ pub struct Request {
 }
 
 impl Request {
-    /// The request for `transcript` under `cfg`, or `None` when the mode
-    /// needs no LLM (transcript only).
+    /// The request for `transcript` under `cfg`: its provider and model,
+    /// and the prompt picked on the record page.
     ///
     /// # Errors
     ///
-    /// When the chosen provider has no API key.
-    pub fn from_config(cfg: &Config, transcript: &str) -> Result<Option<Self>, Error> {
-        if cfg.mode == Mode::Transcript {
-            return Ok(None);
-        }
+    /// When the chosen provider has no API key, or no model is set.
+    pub fn from_config(cfg: &Config, transcript: &str) -> Result<Self, Error> {
         let provider = cfg.provider;
         let api_key = match cfg.api_key(provider) {
             Some(key) => key,
@@ -50,24 +66,25 @@ impl Request {
                 "Pick a model in Settings: Fetch list shows what the server has.".into(),
             ));
         }
-        Ok(Some(Self {
+        Ok(Self {
             provider,
             api_key,
             base_url: cfg.base_url(provider),
             model,
-            system: prompt::system_prompt(cfg.mode, &cfg.translate_to, &cfg.instructions),
+            system: prompt::system_prompt(cfg.prompt_text(), &cfg.translate_to, &cfg.vocabulary),
             transcript: transcript.to_owned(),
-        }))
+        })
     }
 
-    /// Sends the request and returns the model's text, trimmed.
+    /// Sends the request and returns the model's text, trimmed, with
+    /// the tokens it took.
     ///
     /// # Errors
     ///
     /// The provider's own message when it refuses or fails, or a
     /// network error, or an empty reply.
-    pub fn run(&self) -> Result<String, Error> {
-        let text = match self.provider {
+    pub fn run(&self) -> Result<Completion, Error> {
+        let Completion { text, usage } = match self.provider {
             Provider::Anthropic => anthropic::complete(self)?,
             Provider::Google => google::complete(self)?,
             Provider::OpenAi | Provider::DeepSeek | Provider::Local => {
@@ -81,7 +98,7 @@ impl Request {
                     .into(),
             ));
         }
-        Ok(text)
+        Ok(Completion { text, usage })
     }
 }
 

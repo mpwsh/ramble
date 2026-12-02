@@ -1,96 +1,89 @@
-# Style and vocabulary: examples
+# Prompts: examples and tips
 
-Settings → Output → *Style and vocabulary* goes into every request
-Ramble sends to the summary model. Use it for two things:
+A prompt says what to make of what you said. Pick one on the record
+page; add, edit and delete them in Settings → Prompts.
 
-- **Your words.** List the names you say often. Parakeet hears sounds,
-  not meaning, so "LiteLLM" can come out as "Light Telem". With the
-  word in the list, the model puts it back.
-- **Your format.** Say what the result should look like, as you would
-  to a person.
+Ramble comes with six: *Summary*, *Clean text*, *Agent tasks*, *Meeting
+notes*, *Message* and *Commit message*. Read them in Settings → Prompts
+to see how they're written. *Restore built-in prompts* puts them back
+as they came, and keeps any of your own.
 
-Ramble already asks for the result in your own voice (first person, as
-if you wrote it) and in the language you picked, so there's no need to
-repeat that here.
+## What Ramble already asks for
 
-Pick one example below, change the terms to yours, and paste it into the
-field. Mixing several makes each one weaker. Keep it to a few lines:
-every line is a rule the model tries to follow, and short rules are
-followed better.
+Every request starts with the same instructions, before your prompt.
+They ask the model to:
 
-## Tasks for a coding agent
+- write it as you, in the first person, never "the speaker"
+- write in the language you spoke, or the one picked on the record page
+- fix words the speech model misheard, using your vocabulary
+- add nothing you didn't say
+- reply with the text only: no title, no preamble, no sign-off
 
-For talking through changes and pasting the result into Claude Code,
-Codex or an issue.
+So a prompt only needs to say what it's for. Repeating these costs
+nothing but makes each prompt longer to read.
 
-```
-Terms I use: LiteLLM, Kubernetes, kubectl, Slint, Rust, Ollama, GitHub Actions. Fix anything that sounds like them.
+## Vocabulary, not prompts, for your words
 
-When I give work, write:
-- Context: one or two sentences on what this is about and why.
-- Tasks: one change per bullet, starting with a verb. Keep any detail I gave about how, or how to know it's done.
-- Don't change: anything I said to keep as is.
-- Questions: anything I asked rather than asked for.
-
-When I correct myself, keep only the final version. Keep file names, settings, flags, versions and error messages exactly as I said them, in backticks. Don't add tasks I didn't mention; mark unclear ones with (?). Leave out any section that would be empty.
-```
-
-## Meeting notes
-
-For talking right after a call, while you still remember it.
+Settings → Prompts → *Vocabulary* is one list that goes with every
+prompt. Put product names, tools, people and project words there:
 
 ```
-Write it as meeting notes:
-- Decisions: what we agreed.
-- Actions: who does what, by when, one per line, owner first.
-- Open: what is still undecided.
-
-Use people's names as I said them. Don't guess a date or an owner I didn't say; write "(no owner)" or "(no date)".
+LiteLLM, Kubernetes, kubectl, Slint, Ollama, GitHub Actions, Parakeet
 ```
 
-## A message to send
+If the same word keeps coming back wrong, add it, even if it's also an
+example in one of your prompts.
 
-For an email or a Slack reply you'd rather say than type.
-
-```
-Write it as a message from me, ready to send: a short greeting, then the point in the first sentence. Friendly and plain, no "I hope this finds you well". Under 120 words unless I list several things, then use bullets.
-```
-
-## Commit message or pull request
-
-For describing a change you just made.
+If you mix languages, say so there too:
 
 ```
-Write a commit message: a subject line under 60 characters in the imperative ("Add …", "Fix …"), a blank line, then what changed and why in short lines. Code names in backticks. No "This commit".
+LiteLLM, Kubernetes, deploy, pull request, cluster. I mix Spanish and English: keep technical terms and code in English.
 ```
 
-## Notes to myself
+## More prompts to start from
 
-For thinking out loud and keeping the thought.
+Paste one into a new prompt and change it to fit.
+
+**Notes to myself**: thinking out loud, kept close to how you said it.
 
 ```
 Keep it in my words and my order; only cut the false starts and repeats. Short paragraphs, no headings, no bullet points unless I list things.
 ```
 
-## Mixed English and Spanish
-
-For speaking Spanish with English technical terms, or the other way
-around. Pick the output language with the language picker on the record
-page; this keeps the terms from being translated.
+**Standup**
 
 ```
-I mix Spanish and English. Keep technical terms, product names and code in English, whatever language the result is in: deploy, pull request, cluster, LiteLLM, Kubernetes.
+Write it as my standup update: Yesterday, Today, Blockers. One line each; "none" when I didn't mention it.
+```
+
+**Bug report**
+
+```
+Write it as a bug report: what I did, what I expected, what happened instead, and anything I said about where it happens (version, system, browser). Keep error messages exactly as I said them, in backticks. Mark guesses with (?).
+```
+
+**Reply to an email**: say what you want to answer; it writes the reply.
+
+```
+Write it as an email reply from me. Answer only what I mention, in the order I mention it. Friendly and plain, no "I hope this finds you well". Under 150 words.
+```
+
+**Decision log**
+
+```
+Write it as a decision record: Decision (one sentence), Why (the reasons I gave), Alternatives (what I ruled out and why), Follow-ups. Leave out a section I didn't talk about.
 ```
 
 ## Tips
 
-- **The terms list does the most.** If the same word keeps coming back
-  wrong, add it, even when it's already in your instructions as an
-  example.
+- **Say what the result looks like,** as you would to a person: the
+  sections, bullets or not, how long.
 - **Say what to leave out.** "No intro, no sign-off" works better than
   "be concise".
-- **Clean text** mode (on the record page) keeps everything you said
-  and only tidies it; *Summary* shortens it. Most of these examples fit
-  *Summary*; *Notes to myself* also works with *Clean text*.
-- **Small local models** follow short instructions best. With Ollama,
-  keep to the terms list and one or two format rules.
+- **Don't let it guess.** For anything you might not say (a date, an
+  owner), tell it what to write instead: "(no date)".
+- **Keep it short.** Every line is a rule the model tries to follow, and
+  short rules are followed better. Small local models especially: with
+  Ollama, keep to two or three.
+- **Name it for when you'd use it.** The record page shows the names,
+  so "Standup" picks faster than "Format 3".

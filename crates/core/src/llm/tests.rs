@@ -1,7 +1,7 @@
 //! The clients against a local mock server.
 
-use super::{Request, anthropic, google, mock, openai, system_prompt};
-use crate::config::{Config, Mode, Provider};
+use super::{Request, Usage, anthropic, google, mock, openai, system_prompt};
+use crate::config::{Config, Provider};
 
 fn request(provider: Provider, model: &str) -> Request {
     Request {
@@ -9,7 +9,7 @@ fn request(provider: Provider, model: &str) -> Request {
         api_key: "test-key".into(),
         base_url: String::new(),
         model: model.into(),
-        system: system_prompt(Mode::Summary, "Spanish", ""),
+        system: system_prompt("Summarize it.", "Spanish", ""),
         transcript: "so um the thing is we ship friday".into(),
     }
 }
@@ -18,11 +18,18 @@ fn request(provider: Provider, model: &str) -> Request {
 fn anthropic_sends_key_version_model_and_transcript_and_reads_the_text() {
     let (base, seen) = mock::serve_once(
         200,
-        r#"{"content":[{"type":"text","text":"Se publica el viernes."}],"stop_reason":"end_turn"}"#,
+        r#"{"content":[{"type":"text","text":"Se publica el viernes."}],"stop_reason":"end_turn","usage":{"input_tokens":412,"output_tokens":9}}"#,
     );
     let out =
         anthropic::complete_at(&base, &request(Provider::Anthropic, "claude-haiku-5-5")).unwrap();
-    assert_eq!(out, "Se publica el viernes.");
+    assert_eq!(out.text, "Se publica el viernes.");
+    assert_eq!(
+        out.usage,
+        Some(Usage {
+            input: 412,
+            output: 9
+        })
+    );
     let seen = seen.join().unwrap();
     assert_eq!(seen.request_line, "POST /messages HTTP/1.1");
     assert_eq!(seen.header("x-api-key"), Some("test-key"));
@@ -75,11 +82,19 @@ fn anthropic_model_list_returns_ids_in_api_order() {
 fn gemini_sends_key_instructions_and_transcript_and_joins_text_parts() {
     let (base, seen) = mock::serve_once(
         200,
-        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Se publica "},{"text":"el viernes."}]}}]}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Se publica "},{"text":"el viernes."}]}}],"usageMetadata":{"promptTokenCount":380,"candidatesTokenCount":7,"thoughtsTokenCount":20}}"#,
     );
     let out =
         google::complete_at(&base, &request(Provider::Google, "models/gemini-3.8-flash")).unwrap();
-    assert_eq!(out, "Se publica el viernes.");
+    assert_eq!(out.text, "Se publica el viernes.");
+    // Thinking counts as output: it is billed as output.
+    assert_eq!(
+        out.usage,
+        Some(Usage {
+            input: 380,
+            output: 27
+        })
+    );
     let seen = seen.join().unwrap();
     assert_eq!(
         seen.request_line,
@@ -122,24 +137,52 @@ fn gemini_blocked_prompt_says_why() {
 }
 
 #[test]
-fn transcript_only_mode_makes_no_request() {
+fn the_picked_prompt_and_the_vocabulary_go_into_the_request() {
     let cfg = Config {
-        mode: Mode::Transcript,
+        provider: Provider::Local,
+        prompt: "Meeting notes".into(),
+        vocabulary: "LiteLLM, Kubernetes".into(),
         ..Config::default()
     };
-    let req = Request::from_config(&cfg, "hola").expect("no key is needed without a request");
-    assert!(req.is_none(), "made a request: {req:?}");
+    let req = Request::from_config(&cfg, "hola").unwrap();
+    assert!(
+        req.system.contains("Write it as meeting notes"),
+        "{}",
+        req.system
+    );
+    assert!(
+        req.system
+            .contains("exactly like this: LiteLLM, Kubernetes."),
+        "{}",
+        req.system
+    );
+}
+
+#[test]
+fn no_usage_reported_is_no_usage_shown() {
+    let (base, seen) = mock::serve_once(200, r#"{"choices":[{"message":{"content":"Hecho."}}]}"#);
+    let req = request(Provider::DeepSeek, "deepseek-flash");
+    let out = openai::complete_at(openai::service(Provider::DeepSeek), &base, &req).unwrap();
+    assert_eq!(out.usage, None);
+    seen.join().unwrap();
 }
 
 #[test]
 fn openai_sends_bearer_key_system_and_transcript_and_skips_reasoning() {
     let (base, seen) = mock::serve_once(
         200,
-        r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"Se publica el viernes."}}]}"#,
+        r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"Se publica el viernes."}}],"usage":{"prompt_tokens":350,"completion_tokens":8}}"#,
     );
     let req = request(Provider::OpenAi, "gpt-6-luna");
     let out = openai::complete_at(openai::service(Provider::OpenAi), &base, &req).unwrap();
-    assert_eq!(out, "Se publica el viernes.");
+    assert_eq!(out.text, "Se publica el viernes.");
+    assert_eq!(
+        out.usage,
+        Some(Usage {
+            input: 350,
+            output: 8
+        })
+    );
     let seen = seen.join().unwrap();
     assert_eq!(seen.request_line, "POST /chat/completions HTTP/1.1");
     assert_eq!(seen.header("authorization"), Some("Bearer test-key"));
@@ -173,7 +216,7 @@ fn openai_retries_without_reasoning_effort_when_a_model_refuses_it() {
     ]);
     let req = request(Provider::OpenAi, "gpt-6.2-astra");
     let out = openai::complete_at(openai::service(Provider::OpenAi), &base, &req).unwrap();
-    assert_eq!(out, "Listo.");
+    assert_eq!(out.text, "Listo.");
     let seen = seen.join().unwrap();
     assert_eq!(seen[0].body["reasoning_effort"], "none");
     assert!(
@@ -189,7 +232,7 @@ fn deepseek_turns_thinking_off() {
     let (base, seen) = mock::serve_once(200, r#"{"choices":[{"message":{"content":"Hecho."}}]}"#);
     let req = request(Provider::DeepSeek, "deepseek-flash");
     let out = openai::complete_at(openai::service(Provider::DeepSeek), &base, &req).unwrap();
-    assert_eq!(out, "Hecho.");
+    assert_eq!(out.text, "Hecho.");
     let seen = seen.join().unwrap();
     assert_eq!(seen.body["thinking"]["type"], "disabled");
     assert!(seen.body["max_tokens"].as_u64().is_some_and(|n| n > 0));
@@ -230,7 +273,7 @@ fn local_server_gets_no_key_and_thinking_off() {
         ..request(Provider::Local, "qwen3.5:4b")
     };
     let out = openai::complete(openai::service(Provider::Local), &req).unwrap();
-    assert_eq!(out, "Hecho.");
+    assert_eq!(out.text, "Hecho.");
     let seen = seen.join().unwrap();
     assert_eq!(seen.request_line, "POST /chat/completions HTTP/1.1");
     assert!(seen.header("authorization").is_none(), "sent a key");
@@ -266,7 +309,7 @@ fn local_needs_no_key_to_build_a_request() {
         provider: Provider::Local,
         ..Config::default()
     };
-    let req = Request::from_config(&cfg, "hola").unwrap().unwrap();
+    let req = Request::from_config(&cfg, "hola").unwrap();
     assert_eq!(req.base_url, "http://localhost:11434/v1");
     assert_eq!(req.model, "qwen3.5:4b");
 }
