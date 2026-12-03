@@ -4,8 +4,31 @@ ramble-core has its own version, apart from the Ramble app's. Each
 release is tagged `core-v<version>`; pin that tag:
 
 ```toml
-ramble-core = { git = "https://github.com/mpwsh/ramble", tag = "core-v0.3.0", default-features = false, features = ["stt", "llm"] }
+ramble-core = { git = "https://github.com/mpwsh/ramble", tag = "core-v0.3.1", default-features = false, features = ["stt", "llm"] }
 ```
+
+## 0.3.1
+
+Ships with Ramble 0.3.0. No API change.
+
+### Fixed
+
+- **`Segmenter`: the words just after a cut were dropped.** A segment
+  cut mid-speech at its maximum length carries on in a new one; when
+  the speaker stopped within 0.3 s of the cut, that new one was taken
+  for a click and thrown away, with the end of the sentence in it.
+  What follows a cut is now kept however short.
+
+### Changed
+
+- `HotkeyMode::label()` reads "Press to start and pause" and "Press to
+  start and stop" (was "Toggle start / pause", "Toggle start / stop").
+- `Debug` for `ProviderSettings` and `llm::Request` shows `[key]` in
+  place of the API key, so a `{:?}` in a log can't leak it. Both were
+  derived before; code that parsed their `Debug` text would notice.
+- Download progress counts decimal megabytes ("640 of 670 MB"), the
+  unit of the size the app quotes elsewhere; it used to divide by
+  1,048,576 and call the result MB.
 
 ## 0.3.0
 

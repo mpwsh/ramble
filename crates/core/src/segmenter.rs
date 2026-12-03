@@ -185,6 +185,9 @@ pub struct Segmenter {
     /// Samples at the head of `current` that came from before the onset.
     prefill_len: usize,
     in_speech: bool,
+    /// The open segment carries on from one cut mid-speech: however
+    /// short, it is the end of a sentence, not a click.
+    after_cut: bool,
     /// Frames since the VAD last said "speech".
     quiet_frames: u64,
     level: f32,
@@ -206,6 +209,7 @@ impl Segmenter {
             position: 0,
             prefill_len: 0,
             in_speech: false,
+            after_cut: false,
             quiet_frames: 0,
             level: 0.0,
             max_samples: secs_to_samples(DEFAULT_MAX_SEGMENT_SECS),
@@ -279,6 +283,7 @@ impl Segmenter {
                 let seg = self.take(0);
                 self.prefill_len = 0;
                 self.current_start = self.position + frame.len() as u64;
+                self.after_cut = true;
                 return seg;
             }
             None
@@ -295,11 +300,18 @@ impl Segmenter {
     }
 
     /// The open segment, unless what it holds of actual voice (less the
-    /// prefill and `tail` samples of trailing pause) is too short.
+    /// prefill and `tail` samples of trailing pause) is too short to be
+    /// speech. What follows a cut is speech already, so any voice at all
+    /// is kept: dropping it lost the last syllables of a long sentence.
     fn take(&mut self, tail: usize) -> Option<Segment> {
         let samples = mem::take(&mut self.current);
         let voiced = samples.len().saturating_sub(self.prefill_len + tail);
-        (voiced >= secs_to_samples(MIN_SEGMENT_SECS)).then_some(Segment {
+        let least = if mem::take(&mut self.after_cut) {
+            1
+        } else {
+            secs_to_samples(MIN_SEGMENT_SECS)
+        };
+        (voiced >= least).then_some(Segment {
             start_sample: self.current_start,
             samples,
         })
@@ -463,6 +475,32 @@ mod tests {
         }
         let second = closed[1].start_sample as f32 / RATE as f32;
         assert!((3.4..4.0).contains(&second), "second segment at {second} s");
+    }
+
+    #[test]
+    fn the_end_of_a_cut_sentence_is_kept_however_short() {
+        // Speech that runs a little past the cut, by every amount from
+        // nothing to most of a second: wherever the cut falls, the words
+        // after it are speech, not a click.
+        for extra_ms in (0..800).step_by(50) {
+            let mut s = segmenter();
+            let mut stream = tone(1.0, 0.0);
+            stream.extend(tone(
+                DEFAULT_MAX_SEGMENT_SECS - 0.5 + extra_ms as f32 / 1000.0,
+                0.3,
+            ));
+            let speech_ends = stream.len() as u64;
+            stream.extend(tone(2.0, 0.0));
+            let closed = s.push(&stream);
+            let last = closed.last().expect("at least the cut piece");
+            let last_end = last.start_sample + last.samples.len() as u64;
+            assert!(
+                last_end >= speech_ends,
+                "{extra_ms} ms: {} segments; the last ends at sample {last_end}, the speech at \
+                 {speech_ends}",
+                closed.len()
+            );
+        }
     }
 
     #[test]

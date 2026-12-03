@@ -31,13 +31,13 @@ pub struct Completion {
 pub(super) const MAX_OUTPUT_TOKENS: u32 = 8192;
 
 /// One request's worth of settings, copied out of [`Config`] so the
-/// thread that runs it never holds the config.
-#[derive(Debug, Clone)]
+/// thread that runs it never holds the config. Its `Debug` leaves the
+/// key out.
+#[derive(Clone)]
 pub struct Request {
     /// Who runs it.
     pub provider: Provider,
     /// The provider's API key; empty for a local server without one.
-    // TODO(keychain): an `ApiKey` type whose `Debug` prints nothing.
     pub api_key: String,
     /// The server, for a local model; empty for the public APIs.
     pub base_url: String,
@@ -47,6 +47,19 @@ pub struct Request {
     pub system: String,
     /// What was said.
     pub transcript: String,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("provider", &self.provider)
+            .field("api_key", &crate::config::redacted(&self.api_key))
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("system", &self.system)
+            .field("transcript", &self.transcript)
+            .finish()
+    }
 }
 
 impl Request {

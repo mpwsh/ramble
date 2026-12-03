@@ -1,7 +1,11 @@
-//! The settings page (Recording, Prompts' neighbours, Models,
-//! Appearance) and the model picker under the result: filling the page
-//! from the draft, reading it back, saving, and looking for a local
-//! server. `impl App` continued from `main.rs`.
+//! The settings sheet (General, Recording, Models; Prompts is in
+//! `prompts.rs`) and the model picker in the result's header: filling
+//! the sheet from the draft, reading it back, saving or cancelling, and
+//! looking for a local server. `impl App` continued from `main.rs`.
+//!
+//! The sheet is the only place the draft is edited, and it closes two
+//! ways: Save, which writes the draft, and Cancel, which drops it. So
+//! no edit outlives the sheet half-kept.
 
 use std::str::FromStr;
 
@@ -20,7 +24,9 @@ impl App {
         self.ui
             .set_speech_model_name(models::SPEECH_MODEL_NAME.into());
         self.ui.set_speech_model_ready(ready);
-        let mb = models::disk_usage() / 1_048_576;
+        // Decimal megabytes, the unit of the "about 670 MB" below: the two
+        // lines describe the same files and should not disagree by 30.
+        let mb = models::disk_usage() / 1_000_000;
         self.ui.set_speech_model_status(
             if ready {
                 format!("Downloaded · {mb} MB")
@@ -94,32 +100,29 @@ impl App {
         self.show_dirty();
     }
 
-    /// A field on the page changed (the window's `changed` handlers).
+    /// A field on the sheet changed (the window's `changed` handlers).
+    /// News about an earlier state of the sheet ("Built-in prompts
+    /// restored") goes; why it could not be saved stays until it can.
     pub(crate) fn settings_edited(&mut self) {
         self.read_settings_page();
+        if !self.ui.get_settings_note_is_error() {
+            self.note("");
+        }
         self.show_dirty();
     }
 
-    /// Save and Discard changes while the page differs from what's
-    /// saved, Close otherwise. Going from saved to changed drops the
-    /// last status ("Saved"), so the footer says "Unsaved changes".
+    /// Save is on while the sheet differs from what's saved.
     pub(crate) fn show_dirty(&self) {
-        let dirty = self.draft != self.page_saved;
-        if dirty && !self.ui.get_settings_dirty() && !self.ui.get_settings_note_is_error() {
-            self.note("");
-        }
-        self.ui.set_settings_dirty(dirty);
+        self.ui.set_settings_dirty(self.draft != self.page_saved);
     }
 
-    /// The settings page came up (the gear, Edit, Set up a model). Edits
-    /// left on it from before are still there, unsaved: say so.
+    /// The sheet came up (the gear, Edit prompts, Set up a model). It
+    /// starts as saved: the last one closed with Save or Cancel.
     pub(crate) fn settings_opened(&mut self) {
         self.read_settings_page();
         self.refresh_devices();
         self.show_speech_model();
-        if self.draft != self.page_saved {
-            self.note("Unsaved changes from before. Save to keep them, or discard them.");
-        }
+        self.note("");
         self.show_dirty();
     }
 
@@ -161,7 +164,16 @@ impl App {
         s.api_key = ui.get_api_key().trim().to_owned();
         s.model = ui.get_model().trim().to_owned();
         if p == Provider::Local {
-            s.base_url = ui.get_server_url().trim().to_owned();
+            // The page shows the default address when none is saved, and
+            // shows any address without its last slash. Reading that back
+            // is not an edit: keep the saved spelling unless the address
+            // itself changed, or Save lights up over nothing.
+            let typed = ui.get_server_url().trim().to_owned();
+            s.base_url = if typed.trim_end_matches('/') == self.page_saved.base_url(p) {
+                self.page_saved.provider_settings(p).base_url.clone()
+            } else {
+                typed
+            };
         }
         let d = &mut self.draft;
         d.silence_stop_secs = u32::try_from(ui.get_silence_secs())
@@ -240,23 +252,13 @@ impl App {
                 }
                 .into(),
             ),
+            // The window opens them as a dialogue to choose from.
             Ok(models) => {
-                let n = models.len();
-                self.ui.set_model_choices(strings(
-                    std::iter::once("Choose from the list…".to_owned()).chain(models),
-                ));
                 self.ui.set_model_error("".into());
-                self.note(&if n == 1 {
-                    "1 model available".to_owned()
-                } else {
-                    format!("{n} models available")
-                });
+                self.ui.set_model_choices(strings(models));
             }
-            // Shown on the settings page itself: no "in Settings" there.
-            // Shown on the settings page itself: no "in Settings" there.
-            Err(ramble_core::Error::Llm(e)) => {
-                self.ui.set_model_error(e.to_string().into());
-            }
+            // Shown on the settings sheet itself: `to_string()`, which
+            // says no "in Settings".
             Err(e) => self.ui.set_model_error(e.to_string().into()),
         }
     }
@@ -271,7 +273,10 @@ impl App {
             self.ui.set_shortcut_error(
                 "Shortcut not recognized. Click the field and press the keys again.".into(),
             );
-            self.note_error("Not saved. Fix the shortcut above, then save.");
+            // Where the field is: the note says what to fix, the tab
+            // shows it.
+            self.ui.set_settings_tab(1);
+            self.note_error("Not saved. Fix the shortcut, then save.");
             return;
         }
         self.tidy_prompt_names();
@@ -284,13 +289,20 @@ impl App {
         self.show_dirty();
         self.show_mic();
         match self.save_config() {
+            // Saved: the sheet closes, and the record page says so
+            // unless it has something of its own to say.
             Ok(()) => {
                 let path = ramble_core::Config::path()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
                 log::info!("settings saved to {path}");
-                self.note("Saved");
+                self.note("");
+                self.ui.set_settings_open(false);
+                if self.phase == ramble_core::State::Idle {
+                    self.set_status("Settings saved");
+                }
             }
+            // In use, but not on disk: the sheet stays, saying why.
             Err(e) => {
                 log::warn!("saving settings: {e:?}");
                 self.note_error(&e.to_string());
@@ -305,15 +317,17 @@ impl App {
         self.check_local();
     }
 
+    /// Cancel: the sheet goes back to what is saved (the window closes
+    /// it).
     pub(crate) fn revert_settings(&mut self) {
         self.draft = self.cfg.clone();
         self.fill_settings_page();
         self.ui.set_model_error("".into());
         self.ui.set_shortcut_error("".into());
-        self.note("Changes discarded");
+        self.note("");
     }
 
-    /// A line under the settings page.
+    /// A line of news at the top of the settings sheet.
     pub(crate) fn note(&self, text: &str) {
         self.ui.set_settings_note(text.into());
         self.ui.set_settings_note_is_error(false);
@@ -324,7 +338,7 @@ impl App {
         self.ui.set_settings_note_is_error(true);
     }
 
-    // ── Model picker, under the result ──
+    // ── Model picker, in the result's header ──
 
     /// Lists what can write the result now: each service with a key, at
     /// its chosen model, and each model the local server has, when it
@@ -377,7 +391,26 @@ impl App {
         self.picker = picker;
     }
 
-    /// Picked under the result: that provider and model write the next
+    /// Picked in the record page's status bar: the mic the next recording
+    /// uses. Saved at once, like the prompt and the language; the
+    /// settings sheet shows the same choice.
+    pub(crate) fn mic_picked(&mut self, index: i32) {
+        let device = usize::try_from(index)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| self.devices.get(i).cloned())
+            .unwrap_or_default();
+        for cfg in [&mut self.cfg, &mut self.draft, &mut self.page_saved] {
+            cfg.input_device.clone_from(&device);
+        }
+        if let Err(e) = self.save_config() {
+            log::warn!("saving settings: {e:?}");
+        }
+        self.refresh_devices();
+        self.show_mic();
+    }
+
+    /// Picked in the result's header: that provider and model write the next
     /// result. Saved at once, like the prompt and the language.
     pub(crate) fn model_picked(&mut self, index: i32) {
         let Some((provider, model)) = usize::try_from(index)

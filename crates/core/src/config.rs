@@ -214,8 +214,8 @@ impl HotkeyMode {
     /// The name the settings show.
     pub fn label(self) -> &'static str {
         match self {
-            HotkeyMode::Toggle => "Toggle start / pause",
-            HotkeyMode::StartStop => "Toggle start / stop",
+            HotkeyMode::Toggle => "Press to start and pause",
+            HotkeyMode::StartStop => "Press to start and stop",
             HotkeyMode::Hold => "Hold to record",
         }
     }
@@ -252,8 +252,9 @@ pub const LANGUAGES: [&str; 8] = [
 ];
 
 /// One provider's key and model, kept apart so switching back and
-/// forth keeps both.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// forth keeps both. Its `Debug` says whether there is a key, never the
+/// key: a `{:?}` of the settings in a log must not leak it.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderSettings {
     /// Empty: use the environment variable ([`Provider::key_env`]).
@@ -263,6 +264,21 @@ pub struct ProviderSettings {
     /// The server, for a local model. Empty: [`Provider::default_base_url`].
     #[serde(skip_serializing_if = "String::is_empty")]
     pub base_url: String,
+}
+
+impl std::fmt::Debug for ProviderSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderSettings")
+            .field("api_key", &redacted(&self.api_key))
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/// What a `Debug` shows in place of a key: that there is one, or not.
+pub(crate) fn redacted(key: &str) -> &'static str {
+    if key.is_empty() { "" } else { "[key]" }
 }
 
 /// Everything the app remembers. Fields missing from the file take
@@ -793,6 +809,15 @@ mod tests {
                 "{default} needs two modifiers"
             );
         }
+    }
+
+    #[test]
+    fn a_key_never_shows_in_debug_output() {
+        let mut cfg = Config::default();
+        cfg.anthropic.api_key = "sk-ant-secret".into();
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("sk-ant-secret"), "{shown}");
+        assert!(shown.contains("[key]"), "{shown}");
     }
 
     #[test]

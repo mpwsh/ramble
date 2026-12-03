@@ -153,6 +153,23 @@ fn agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
+/// How long the archive's download may go without a byte arriving.
+const STALL: Duration = Duration::from_secs(30);
+
+/// For the archive: no limit on the whole download, which takes as long
+/// as the line makes it, but one on each read, so a stalled one fails
+/// (as the speech model's does, in ramble-core's `models`).
+fn download_agent() -> ureq::Agent {
+    ramble_core::net::config()
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(STALL))
+        .timeout_recv_body(None)
+        .timeout_per_read(Some(STALL))
+        .user_agent(format!("Ramble/{CURRENT}"))
+        .build()
+        .into()
+}
+
 /// Where the check asks. `RAMBLE_UPDATE_URL` points it elsewhere, for
 /// testing the updater against a stand-in.
 fn latest_url() -> String {
@@ -235,7 +252,8 @@ pub fn download(release: &Release, progress: &AtomicU32) -> Result<PathBuf, Stri
         )
     })?;
 
-    let agent = agent(Duration::from_secs(600));
+    // The sums and the signature are a few hundred bytes.
+    let agent = agent(Duration::from_secs(60));
     let sums = agent
         .get(&release.sums_url)
         .call()
@@ -260,7 +278,7 @@ pub fn download(release: &Release, progress: &AtomicU32) -> Result<PathBuf, Stri
     let expected = sum_for(&sums, &release.name)
         .ok_or_else(|| format!("the release lists no checksum for {}", release.name))?;
 
-    let mut resp = agent
+    let mut resp = download_agent()
         .get(&release.url)
         .call()
         .map_err(|e| format!("the download failed: {e}"))?;

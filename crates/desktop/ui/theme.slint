@@ -1,0 +1,127 @@
+// Ramble's colours, spacing and type: every value the UI draws with,
+// named for what it is for. Nothing else in `ui/` holds a colour or a
+// size of its own except where a comment says why.
+
+import { Palette } from "std-widgets.slint";
+
+// What a button is for: its fill and its words follow.
+export enum ButtonKind { normal, primary, negative }
+
+// Every colour the app draws with, by what it is for, in a light and a
+// dark theme. Each pair below was measured (WCAG 2): text 4.5:1 or more
+// on its ground, marks that must be seen 3:1. The edges of boxes and
+// controls are faint by choice; their fill sets them apart.
+export global Theme {
+    // From the style's own text colour, so it is right however the
+    // scheme was chosen: by the system, or by the theme setting.
+    out property <bool> dark: Palette.foreground.to-hsv().value > 0.5;
+
+    // ── Grounds ──
+    // One ground from the title bar down: nothing pops out of the
+    // window. Boxes and fields sit a step lighter (dark) or white
+    // (light), with no more than a faint edge.
+    out property <color> page: dark ? #1e1f22 : #f2f3f4;
+    /// Text boxes and fields.
+    out property <color> surface: dark ? #26272b : #ffffff;
+    /// The record row and the title bar: the page itself.
+    out property <color> bar: page;
+    /// The title bar, the same ground as the page.
+    out property <color> header: page;
+    out property <color> on-header: text;
+    out property <color> on-header-quiet: text-quiet;
+
+    // ── Text ──
+    out property <color> text: dark ? #ffffff : #191919;
+    /// Labels, hints, captions: 6.9:1 dark, 6.4:1 light on the page;
+    /// 5.8:1 dark on a control.
+    out property <color> text-quiet: dark ? #a6a8ab : #55585d;
+    /// 4.8:1 dark, 5.1:1 light on a field.
+    out property <color> placeholder: dark ? #8f9297 : #6b6e73;
+
+    // ── Lines ──
+    /// Rules between groups: decoration.
+    out property <color> rule: dark ? #313337 : #dcdee1;
+    /// The edge of a box, a field or a button: faint on purpose, the
+    /// fill already sets it apart. Focus draws the strong ring.
+    out property <color> edge: dark ? #36383d : #d3d5d8;
+    /// A switch that is off: a mark that must be seen, 3.4:1 dark and
+    /// 3.1:1 light on the page.
+    out property <color> off-track: dark ? #6f7278 : #878a8f;
+
+    // ── The highlight colour: the icon's slate blue, kept quiet ──
+    /// 3.5:1 dark, 5.1:1 light on the page; white on it 4.7:1 dark,
+    /// 5.7:1 light.
+    out property <color> accent: dark ? #5a6fbd : #4c62b0;
+    out property <color> accent-hover: accent.mix(#000000, 0.92);
+    out property <color> accent-pressed: accent.mix(#000000, 0.8);
+    out property <color> on-accent: #ffffff;
+    /// The accent as words (a link) and as the focus ring: 8.5:1 dark,
+    /// 7:1 light on the page.
+    out property <color> accent-text: dark ? #a9b8f2 : #3b4e96;
+    /// Behind the chosen row of a list.
+    out property <color> chosen: accent.with-alpha(dark ? 0.3 : 0.16);
+
+    // ── Red: the open mic, and deleting ──
+    out property <color> live: #d63031;
+    out property <color> live-hover: #de4546;
+    out property <color> live-pressed: #b02324;
+    /// Red words: 5:1 light, 7.6:1 dark on the page.
+    out property <color> danger-text: dark ? #ff6b6b : #b3261e;
+
+    // ── Plain controls ──
+    out property <color> control: dark ? #2c2d31 : #ffffff;
+    out property <color> control-hover: dark ? #34363a : #f1f2f3;
+    out property <color> control-pressed: dark ? #3c3e43 : #e4e5e7;
+    /// Under the pointer, on something with no fill of its own.
+    out property <color> hover: dark ? #ffffff1a : #00000012;
+    out property <color> pressed: dark ? #ffffff2e : #00000021;
+    /// Off, or not available: no contrast requirement.
+    out property <color> off-fill: dark ? #2a2b2f : #e2e3e5;
+    out property <color> off-text: dark ? #6a6c70 : #85888c;
+
+    // ── Dialogues, banners, tooltips ──
+    // The window's own colours, so a dialogue reads as part of it: a box
+    // a step lighter than the page (dark) or white (light), with the
+    // same faint edge, over a dimmed page.
+    out property <color> scrim: dark ? #00000099 : #0000004d;
+    out property <color> dialog: surface;
+    out property <color> dialog-edge: edge;
+    out property <color> dialog-text: text;
+    out property <color> dialog-text-quiet: text-quiet;
+    out property <color> dialog-accent-text: accent-text;
+    out property <color> dialog-danger-text: danger-text;
+    out property <color> dialog-hover: hover;
+    out property <color> dialog-pressed: pressed;
+}
+
+// Spacing steps, on a 4px grid. Inside a group is smaller than between
+// groups, so each label reads with its own field.
+export global Space {
+    out property <length> tight: 4px;     // a label and its hint
+    out property <length> row: 8px;       // rows of one group
+    out property <length> gap: 12px;      // controls side by side
+    out property <length> group: 24px;    // between groups
+    out property <length> page-x: 10px;   // the page's margin
+    out property <length> label-column: 104px;
+    /// The window is narrow: form labels go above their fields. Set by
+    /// the window (app.slint) from its width.
+    in-out property <bool> narrow;
+    /// A desktop's control: buttons, fields, pickers, button rows.
+    out property <length> control: 32px;
+    /// Corners of a control; a box adds its padding (concentric).
+    out property <length> radius: 8px;
+    /// Past this the page stops growing and centres: about 75
+    /// characters a line in the result.
+    out property <length> page-max: 640px;
+}
+
+// Type sizes by use. Larger than a desktop's usual, as the N9's are.
+export global Type {
+    out property <string> family: "IBM Plex Sans";
+    /// For what is typed as an identifier: the model's name.
+    out property <string> mono: "IBM Plex Mono";
+    out property <length> small: 12px;    // hints, group headers, captions
+    out property <length> body: 14px;     // controls, rows, the status
+    out property <length> reading: 15px;  // the transcript, the result
+    out property <length> title: 14px;    // the title bar, as a desktop's
+}

@@ -1,0 +1,495 @@
+// What comes up over the window, dark in both themes as the N9's are:
+// the selection dialogue (choose one of these), the query dialogue (one
+// question that must be answered), and the banner (news to read).
+
+import { ListView } from "std-widgets.slint";
+import { Icon, IconSet, IconDisplay } from "@lucide";
+import { Theme, Space, Type, ButtonKind } from "theme.slint";
+import { CapsuleButton, IconButton } from "controls.slint";
+
+// The N9's selection dialogue, over the whole window: a title, the
+// options, the chosen one marked. Arrows move, Enter picks, Escape or a
+// click outside closes. The keyboard stays inside it while it is open.
+export component SelectionDialog inherits Rectangle {
+    in property <string> title;
+    in property <[string]> model;
+    /// The chosen option's place in the list, or -1 when only its name
+    /// is known (`current-text`).
+    in property <int> current;
+    /// The chosen option by name, when its place is not known: the row
+    /// that reads the same is marked.
+    in property <string> current-text;
+    /// A last row that is not an option: "Edit prompts". Empty: none.
+    in property <string> action;
+    callback picked(int);
+    callback action-clicked();
+    callback closed();
+
+    property <int> highlighted: root.current;
+    /// A key was pressed: from then on, the keyboard's row is ringed.
+    /// Opened with a click, the chosen row shows only its tick.
+    property <bool> keyed;
+    property <length> row-height: 44px;
+    property <length> head-height: 52px;
+    property <length> foot-height: root.action == "" ? 8px : 61px;
+    /// As many rows as fit, the rest scrolled to.
+    property <length> list-height: min(root.model.length * root.row-height,
+        max(root.row-height, root.height - 64px - root.head-height - root.foot-height));
+
+    function move(to: int) {
+        root.highlighted = max(0, min(root.model.length - 1, to));
+        list.ensure-row-visible(root.highlighted, ScrollBehavior.instant);
+    }
+
+    background: Theme.scrim;
+
+    // Outside the panel: close.
+    TouchArea {
+        clicked => { root.closed(); }
+    }
+
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            root.keyed = true;
+            if event.text == Key.DownArrow {
+                root.move(root.highlighted + 1);
+            } else if event.text == Key.UpArrow {
+                root.move(root.highlighted - 1);
+            } else if event.text == Key.PageDown {
+                root.move(root.highlighted + 6);
+            } else if event.text == Key.PageUp {
+                root.move(root.highlighted - 6);
+            } else if event.text == Key.Home {
+                root.move(0);
+            } else if event.text == Key.End {
+                root.move(root.model.length - 1);
+            } else if event.text == Key.Return || event.text == " " {
+                if !event.repeat && root.highlighted >= 0 { root.picked(root.highlighted); }
+            } else if event.text == Key.Escape {
+                root.closed();
+            }
+            // Every key ends here, Tab too: nothing behind the dialogue
+            // takes the keyboard while it is open.
+            accept
+        }
+
+        Rectangle {
+            width: min(400px, root.width - 32px);
+            height: root.head-height + 1px + root.list-height + root.foot-height;
+            background: Theme.dialog;
+            border-radius: 16px;
+            border-width: 1px;
+            border-color: Theme.dialog-edge;
+            drop-shadow-blur: 32px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #00000059;
+
+            // A click on the panel itself is not a click outside.
+            TouchArea { }
+
+            VerticalLayout {
+                HorizontalLayout {
+                    height: root.head-height;
+                    padding-left: 20px;
+                    padding-right: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.title;
+                        color: Theme.dialog-text;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: IconSet.X;
+                            label: "Close";
+                            clicked => { root.closed(); }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 1px;
+                    background: Theme.dialog-edge;
+                }
+                list := ListView {
+                    height: root.list-height;
+                    accessible-label: root.title;
+                    for item[i] in root.model: option := Rectangle {
+                        property <bool> chosen: i == root.current
+                            || (root.current-text != "" && item == root.current-text);
+                        height: root.row-height;
+                        accessible-role: list-item;
+                        accessible-label: item;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: self.chosen;
+                        accessible-item-index: i;
+                        accessible-item-count: root.model.length;
+                        accessible-action-default => { root.picked(i); }
+                        Rectangle {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            y: 2px;
+                            height: parent.height - 4px;
+                            border-radius: 10px;
+                            background: row-touch.pressed ? Theme.dialog-pressed
+                                : row-touch.has-hover || (i == root.highlighted && root.keyed) ? Theme.dialog-hover
+                                : transparent;
+                            // The keyboard's row: a ring as well as the fill.
+                            border-width: i == root.highlighted && root.keyed && keys.has-focus ? 1px : 0px;
+                            border-color: Theme.dialog-accent-text;
+                        }
+                        HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 20px;
+                            spacing: Space.gap;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: item;
+                                color: Theme.dialog-text;
+                                font-size: Type.body;
+                                font-weight: option.chosen ? 600 : 500;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                            // The chosen one's check; the room kept on the
+                            // others so the names end at the same place.
+                            VerticalLayout {
+                                alignment: center;
+                                IconDisplay {
+                                    width: 18px;
+                                    height: 18px;
+                                    icon: IconSet.Check;
+                                    size: 18px;
+                                    stroke: Theme.dialog-accent-text;
+                                    stroke-width: 2.25;
+                                    opacity: option.chosen ? 1 : 0;
+                                }
+                            }
+                        }
+                        row-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.picked(i); }
+                        }
+                    }
+                }
+                if root.action != "": VerticalLayout {
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.dialog-edge;
+                    }
+                    HorizontalLayout {
+                        height: 60px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            CapsuleButton {
+                                text: root.action;
+                                clicked => { root.action-clicked(); }
+                            }
+                        }
+                    }
+                }
+                if root.action == "": Rectangle {
+                    height: root.foot-height;
+                }
+            }
+        }
+    }
+
+    // Once the list is laid out: before that its rows have no height to
+    // scroll by.
+    Timer {
+        interval: 1ms;
+        triggered => {
+            self.running = false;
+            list.ensure-row-visible(root.highlighted, ScrollBehavior.instant);
+        }
+    }
+}
+
+// The N9's query dialogue: one question that must be answered. A title
+// that says what will happen, a line on what is lost, and the answers
+// stacked, the one asked about first. Escape, and a click outside, are
+// the second answer.
+export component QueryDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> body;
+    /// The answer that does it: "Delete model".
+    in property <string> confirm;
+    /// The answer that doesn't: "Cancel".
+    in property <string> cancel: "Cancel";
+    /// A third answer between them, that loses something: "Close
+    /// without saving". Red words.
+    in property <string> other;
+    /// The first answer deletes or discards: red words, and the
+    /// keyboard starts on the last one.
+    in property <bool> negative;
+    callback confirmed();
+    callback other-chosen();
+    callback cancelled();
+
+    property <int> count: root.other != "" ? 3 : 2;
+    /// A key was pressed: from then on, the keyboard's answer is ringed.
+    property <bool> keyed;
+    /// The answer the keyboard is on, from 0 at the top.
+    property <int> on: root.negative ? root.count - 1 : 0;
+
+    function choose-on() {
+        if root.on == 0 {
+            root.confirmed();
+        } else if root.on == root.count - 1 {
+            root.cancelled();
+        } else {
+            root.other-chosen();
+        }
+    }
+
+    background: Theme.scrim;
+    accessible-role: region;
+    accessible-label: root.title;
+
+    TouchArea {
+        clicked => { root.cancelled(); }
+    }
+
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            root.keyed = true;
+            if event.text == Key.Tab || event.text == Key.DownArrow {
+                root.on = root.on == root.count - 1 ? 0 : root.on + 1;
+            } else if event.text == Key.Backtab || event.text == Key.UpArrow {
+                root.on = root.on == 0 ? root.count - 1 : root.on - 1;
+            } else if event.text == Key.Return || event.text == " " {
+                if !event.repeat {
+                    root.choose-on();
+                }
+            } else if event.text == Key.Escape {
+                root.cancelled();
+            }
+            accept
+        }
+
+        Rectangle {
+            width: min(360px, root.width - 32px);
+            height: content.preferred-height;
+            background: Theme.dialog;
+            border-radius: 16px;
+            border-width: 1px;
+            border-color: Theme.dialog-edge;
+            drop-shadow-blur: 32px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #00000059;
+
+            TouchArea { }
+
+            content := VerticalLayout {
+                padding: 24px;
+                padding-bottom: 20px;
+                spacing: 8px;
+                Text {
+                    text: root.title;
+                    color: Theme.dialog-text;
+                    font-size: 18px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                if root.body != "": Text {
+                    text: root.body;
+                    color: Theme.dialog-text-quiet;
+                    font-size: Type.body;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 8px; }
+                first := CapsuleButton {
+                    height: 40px;
+                    text: root.confirm;
+                    kind: root.negative ? ButtonKind.negative : ButtonKind.primary;
+                    horizontal-stretch: 1;
+                    clicked => { root.confirmed(); }
+                    // The dialogue holds the keyboard; this is where it is.
+                    Rectangle {
+                        x: -3px;
+                        y: -3px;
+                        width: parent.width + 6px;
+                        height: parent.height + 6px;
+                        border-radius: parent.border-radius + 3px;
+                        border-width: root.on == 0 && root.keyed && keys.has-focus ? 2px : 0px;
+                        border-color: Theme.dialog-accent-text;
+                    }
+                }
+                if root.other != "": CapsuleButton {
+                    height: 40px;
+                    text: root.other;
+                    kind: ButtonKind.negative;
+                    horizontal-stretch: 1;
+                    clicked => { root.other-chosen(); }
+                    Rectangle {
+                        x: -3px;
+                        y: -3px;
+                        width: parent.width + 6px;
+                        height: parent.height + 6px;
+                        border-radius: parent.border-radius + 3px;
+                        border-width: root.on == 1 && root.count == 3 && root.keyed && keys.has-focus ? 2px : 0px;
+                        border-color: Theme.dialog-accent-text;
+                    }
+                }
+                second := CapsuleButton {
+                    height: 40px;
+                    text: root.cancel;
+                    horizontal-stretch: 1;
+                    clicked => { root.cancelled(); }
+                    Rectangle {
+                        x: -3px;
+                        y: -3px;
+                        width: parent.width + 6px;
+                        height: parent.height + 6px;
+                        border-radius: parent.border-radius + 3px;
+                        border-width: root.on == root.count - 1 && root.keyed && keys.has-focus ? 2px : 0px;
+                        border-color: Theme.dialog-accent-text;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A banner's answers: the one offered, and the other.
+export component BannerAnswers inherits HorizontalLayout {
+    in property <string> action;
+    in property <bool> action-enabled;
+    in property <string> other;
+    callback action-clicked();
+    callback other-clicked();
+    spacing: Space.row;
+    if root.action != "": VerticalLayout {
+        alignment: center;
+        CapsuleButton {
+            text: root.action;
+            kind: ButtonKind.primary;
+            enabled: root.action-enabled;
+            clicked => { root.action-clicked(); }
+        }
+    }
+    if root.other != "": VerticalLayout {
+        alignment: center;
+        CapsuleButton {
+            text: root.other;
+            clicked => { root.other-clicked(); }
+        }
+    }
+}
+
+// The N9's banner: news that needs reading. Dark in both themes, with a
+// mark that says what kind of news it is, the words whole, and up to
+// two answers: beside the words, or under them when the banner is too
+// narrow for both.
+export component Banner inherits Rectangle {
+    in property <string> text;
+    in property <Icon> icon;
+    /// Something went wrong: the mark is red, and screen readers are
+    /// told at once.
+    in property <bool> error;
+    /// Can be put away with a cross.
+    in property <bool> dismissable;
+    /// The answer offered: "Update and restart". Empty: none.
+    in property <string> action;
+    in property <bool> action-enabled: true;
+    /// The other answer: "Not now". Empty: none.
+    in property <string> other;
+    callback action-clicked();
+    callback other-clicked();
+    callback dismissed();
+
+    /// Too narrow for the words and the answers side by side. Said by
+    /// the page from the window's width: the banner's own width comes
+    /// from the layout this would change.
+    in property <bool> narrow;
+
+    property <bool> has-answers: root.action != "" || root.other != "";
+    property <bool> stacked: root.has-answers && root.narrow;
+
+    background: Theme.dialog;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.dialog-edge;
+    min-height: column.min-height;
+    vertical-stretch: 0;
+    accessible-role: banner;
+
+    column := VerticalLayout {
+        padding-left: 14px;
+        padding-right: root.dismissable ? 6px : 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                alignment: start;
+                padding-top: 9px;
+                IconDisplay {
+                    width: 18px;
+                    height: 18px;
+                    icon: root.icon;
+                    size: 18px;
+                    stroke: root.error ? Theme.dialog-danger-text : Theme.dialog-accent-text;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                Text {
+                    text: root.text;
+                    color: Theme.dialog-text;
+                    font-size: Type.body;
+                    wrap: word-wrap;
+                    accessible-live-region: root.error ? AccessibleLiveness.assertive : AccessibleLiveness.polite;
+                }
+            }
+            if root.has-answers && !root.stacked: BannerAnswers {
+                action: root.action;
+                action-enabled: root.action-enabled;
+                other: root.other;
+                action-clicked => { root.action-clicked(); }
+                other-clicked => { root.other-clicked(); }
+            }
+            if root.dismissable: VerticalLayout {
+                alignment: start;
+                padding-top: 2px;
+                IconButton {
+                    width: 32px;
+                    height: 32px;
+                    icon: IconSet.X;
+                    icon-size: 16px;
+                    label: "Dismiss";
+                    clicked => { root.dismissed(); }
+                }
+            }
+        }
+        if root.stacked: HorizontalLayout {
+            // Under the words, not under the mark.
+            padding-left: 28px;
+            padding-bottom: 4px;
+            alignment: start;
+            BannerAnswers {
+                action: root.action;
+                action-enabled: root.action-enabled;
+                other: root.other;
+                action-clicked => { root.action-clicked(); }
+                other-clicked => { root.other-clicked(); }
+            }
+        }
+    }
+}

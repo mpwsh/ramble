@@ -1,0 +1,171 @@
+// The window's own chrome: the view header, which is also the title
+// bar where the app draws one, the window buttons and the resize edges.
+
+import { Icon, IconSet, IconDisplay } from "@lucide";
+import { Theme, Space, Type } from "theme.slint";
+
+// A window edge or corner, for the system's resize (titlebar.rs).
+export enum ResizeEdge { north, south, east, west, north-west, north-east, south-west, south-east }
+
+// A window button as Windows draws them: the icon alone, the close one
+// red under the pointer. Not in the Tab order, as Windows' own aren't;
+// screen readers reach them as buttons.
+export component CaptionButton inherits Rectangle {
+    in property <Icon> icon;
+    in property <string> label;
+    /// Close: red under the pointer.
+    in property <bool> danger;
+    callback clicked();
+
+    width: 46px;
+    // Windows' own close red; the others take the theme's hover.
+    background: touch.pressed ? (root.danger ? #c42b1cd0 : Theme.pressed)
+        : touch.has-hover ? (root.danger ? #c42b1c : Theme.hover) : transparent;
+    animate background { duration: 100ms; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    IconDisplay {
+        icon: root.icon;
+        size: 14px;
+        stroke: root.danger && touch.has-hover ? #ffffff : Theme.text;
+        stroke-width: 1.25;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// The view header: the window's title bar, on the page's own ground, the
+// view's title in it. Where the app draws the window's title bar (macOS, Windows:
+// titlebar.rs) this is that bar too: dragging it moves the window,
+// double-clicking maximizes it. On macOS the system's close, minimize
+// and zoom buttons float over its left end, so what it holds starts
+// after them. On Windows it ends with the app's own window buttons.
+export component HeaderBar inherits Rectangle {
+    /// The app draws the title bar: this is it.
+    in property <bool> is-titlebar;
+    /// Windows: the app's own minimize, maximize and close.
+    in property <bool> own-controls;
+    in property <bool> maximized;
+    /// Centred on the whole bar, not between what sits either side of
+    /// it, so it stays put whatever the bar holds.
+    in property <string> title;
+    /// The width left on the right of the title for the bar's own
+    /// content, past the caption buttons.
+    out property <length> title-room: (root.width - title-text.preferred-width) / 2
+        - Space.gap - (root.own-controls ? 3 * 46px : 12px);
+    callback drag-window();
+    callback zoom-window();
+    callback minimize-window();
+    callback close-window();
+
+    // A desktop title bar's height: the title, and what a page keeps
+    // at hand beside it (Settings; the sheet's Close or Save).
+    height: 40px;
+    background: Theme.header;
+    accessible-role: window-title-bar;
+
+    // `moved`, not `pressed`: starting the system's window drag on the
+    // press would swallow the second click of a double-click.
+    property <bool> dragging;
+    title-text := Text {
+        x: 0;
+        width: root.width;
+        height: root.height;
+        text: root.title;
+        color: Theme.on-header;
+        font-size: Type.title;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.is-titlebar: TouchArea {
+        moved => {
+            if self.pressed && !root.dragging {
+                root.dragging = true;
+                root.drag-window();
+            }
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.up { root.dragging = false; }
+        }
+        double-clicked => { root.zoom-window(); }
+    }
+
+    HorizontalLayout {
+        // macOS: past the system's three buttons.
+        padding-left: root.is-titlebar && !root.own-controls ? 78px : Space.page-x;
+        padding-right: root.own-controls ? 0px : 12px;
+        spacing: Space.gap;
+        @children
+        if root.own-controls: HorizontalLayout {
+            CaptionButton {
+                icon: IconSet.Minus;
+                label: "Minimize";
+                clicked => { root.minimize-window(); }
+            }
+            CaptionButton {
+                icon: root.maximized ? IconSet.Copy : IconSet.Square;
+                label: root.maximized ? "Restore" : "Maximize";
+                clicked => { root.zoom-window(); }
+            }
+            CaptionButton {
+                icon: IconSet.X;
+                label: "Close";
+                danger: true;
+                clicked => { root.close-window(); }
+            }
+        }
+    }
+}
+
+// The edges of a window the app draws itself (Windows): a press there
+// starts the system's resize. Thin enough to leave the content alone.
+export component ResizeEdges inherits Rectangle {
+    callback resize(ResizeEdge);
+    property <length> edge: 5px;
+    property <length> corner: 10px;
+
+    TouchArea {
+        x: root.corner; y: 0; width: parent.width - 2 * root.corner; height: root.edge;
+        mouse-cursor: ns-resize;
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.north); } }
+    }
+    TouchArea {
+        x: root.corner; y: parent.height - root.edge; width: parent.width - 2 * root.corner; height: root.edge;
+        mouse-cursor: ns-resize;
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.south); } }
+    }
+    TouchArea {
+        x: 0; y: root.corner; width: root.edge; height: parent.height - 2 * root.corner;
+        mouse-cursor: ew-resize;
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.west); } }
+    }
+    TouchArea {
+        x: parent.width - root.edge; y: root.corner; width: root.edge; height: parent.height - 2 * root.corner;
+        mouse-cursor: ew-resize;
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.east); } }
+    }
+    TouchArea {
+        x: 0; y: 0; width: root.corner; height: root.corner;
+        mouse-cursor: nwse-resize;
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.north-west); } }
+    }
+    TouchArea {
+        x: parent.width - root.corner; y: 0; width: root.corner; height: root.corner;
+        mouse-cursor: nesw-resize;
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.north-east); } }
+    }
+    TouchArea {
+        x: 0; y: parent.height - root.corner; width: root.corner; height: root.corner;
+        mouse-cursor: nesw-resize;
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.south-west); } }
+    }
+    TouchArea {
+        x: parent.width - root.corner; y: parent.height - root.corner; width: root.corner; height: root.corner;
+        mouse-cursor: nwse-resize;
+        pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(ResizeEdge.south-east); } }
+    }
+}

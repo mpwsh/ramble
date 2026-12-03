@@ -60,11 +60,19 @@ pub enum Release {
 
 /// The shortcut came up after being held for `held_for` (`None`: the
 /// press didn't start anything), with the app in `phase`.
-pub fn release(held_for: Option<Duration>, phase: State) -> Release {
+///
+/// `start_asked`: the press asked the engine to start and its answer
+/// has not arrived yet, so `phase` still reads `Idle`. The release can
+/// overtake that answer: X11's shortcuts are polled, and a tap shorter
+/// than a poll delivers the press and the release together. Such a
+/// release stops the recording like any other; without this it stopped
+/// nothing, and the mic stayed open with the key up.
+pub fn release(held_for: Option<Duration>, phase: State, start_asked: bool) -> Release {
     let Some(held_for) = held_for else {
         return Release::Nothing;
     };
-    if !matches!(phase, State::Preparing | State::Listening | State::Paused) {
+    let starting = phase == State::Idle && start_asked;
+    if !starting && !matches!(phase, State::Preparing | State::Listening | State::Paused) {
         return Release::Nothing;
     }
     Release::Stop {
@@ -180,26 +188,39 @@ mod tests {
         let long = Some(Duration::from_secs(2));
         let slip = Some(Duration::from_millis(100));
         assert_eq!(
-            release(long, State::Listening),
+            release(long, State::Listening, false),
             Release::Stop { short_tap: false }
         );
         assert_eq!(
-            release(slip, State::Preparing),
+            release(slip, State::Preparing, false),
             Release::Stop { short_tap: true }
         );
     }
 
     #[test]
     fn letting_go_stops_nothing_the_press_did_not_start() {
-        assert_eq!(release(None, State::Listening), Release::Nothing);
+        assert_eq!(release(None, State::Listening, false), Release::Nothing);
         assert_eq!(
-            release(Some(Duration::from_secs(2)), State::Summarizing),
+            release(Some(Duration::from_secs(2)), State::Summarizing, false),
             Release::Nothing
         );
         assert_eq!(
-            release(Some(Duration::from_secs(2)), State::Idle),
+            release(Some(Duration::from_secs(2)), State::Idle, false),
             Release::Nothing
         );
+    }
+
+    #[test]
+    fn letting_go_before_the_engine_has_answered_still_stops_the_recording() {
+        // Press and release arrive together (a tap shorter than X11's
+        // poll): the engine has been asked to start, the window still
+        // says Idle.
+        assert_eq!(
+            release(Some(Duration::ZERO), State::Idle, true),
+            Release::Stop { short_tap: true }
+        );
+        // Asked, and the press was not this hold's: nothing to stop.
+        assert_eq!(release(None, State::Idle, true), Release::Nothing);
     }
 
     fn ended() -> Ended {

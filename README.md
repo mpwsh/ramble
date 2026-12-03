@@ -39,14 +39,14 @@ PipeWire's ALSA plugin) and fontconfig; the tray icon needs a D-Bus
 session.
 
 **Updates**: each time Ramble opens, it asks GitHub for the latest
-release, once. When there's a newer one, a bar at the top offers it:
+release, once. When there's a newer one, a banner at the top offers it:
 *Update and restart* downloads it, checks it against the release's
 `SHA256SUMS` (and, in builds that carry the release key, the signature
 on it), puts it in place of the running app and starts it again once
-nothing is being recorded or written. *Not now* hides the bar until the next start.
+nothing is being recorded or written. *Not now* hides the banner until the next start.
 Ramble updates itself where it is, so its folder must be writable: put
 it in your home folder rather than `Program Files`. If an update fails,
-the bar links to the download page. Set `RAMBLE_NO_UPDATE_CHECK=1` to
+the banner links to the download page. Set `RAMBLE_NO_UPDATE_CHECK=1` to
 turn the check off.
 
 **One copy at a time**: opening Ramble while it runs, from the tray
@@ -54,11 +54,12 @@ or not, brings up the running one instead of starting another.
 
 ## Set up
 
-Open Settings with the cogwheel.
+Open Settings with the cogwheel, at the top right in the title bar.
 
 **Result model** (Settings → Models → Result): pick a provider, paste
 its API key and save. *Get a key at …* under the key field opens the
-page that makes one, and *Fetch list* shows the models the key can use.
+page that makes one, and *Show models* lists the models the key can
+use, to pick from.
 A key can also come from the environment: `ANTHROPIC_API_KEY`,
 `GEMINI_API_KEY`, `OPENAI_API_KEY` or `DEEPSEEK_API_KEY`.
 
@@ -74,7 +75,7 @@ A key can also come from the environment: `ANTHROPIC_API_KEY`,
 background when Ramble starts. If it is missing, your first recording
 downloads it (about 670 MB from Hugging Face, plus the 1.8 MB Silero
 VAD); *Download now* does that ahead of time, and *Delete model* frees the
-space again. A download that breaks off carries on where it stopped,
+space again, after asking. A download that breaks off carries on where it stopped,
 and each file is checked against its known SHA-256 before use. It is kept in `%LOCALAPPDATA%\ramble\models`,
 `~/Library/Application Support/ramble/models` or
 `~/.local/share/ramble/models`; set `RAMBLE_MODELS_DIR` to keep it
@@ -91,7 +92,7 @@ ollama pull qwen3.5:4b
 In Settings → Models → Result, choose *On this computer (Ollama, LM
 Studio)*. The server address starts as Ollama's,
 `http://localhost:11434/v1`; LM Studio's is `http://localhost:1234/v1`,
-and llama.cpp's `llama-server` works too. *Fetch list* shows the models
+and llama.cpp's `llama-server` works too. *Show models* lists the models
 you have installed.
 
 Requests ask the model not to think out loud (`reasoning_effort:
@@ -104,14 +105,14 @@ translation and at keeping your terms exactly as you said them.
 
 ## Use it
 
-- **Record, pause, resume**: the big round button or the tray menu. Text
-  appears as you talk; each stretch of speech is transcribed when you
-  pause.
+- **Record, pause, resume**: the round button at the top left, under
+  the header, or the tray menu. Text appears as you talk; each stretch
+  of speech is transcribed when you pause.
 - **Shortcut**: Ctrl + Alt + Space by default (Control + T on macOS,
   where Ctrl means the Control key, not Command). To change it, click the shortcut
   field in Settings and press a key or a combination: any of Ctrl,
-  Alt (Option), Shift and Cmd (Win) with a key, or an F-key on its own. *Toggle start / pause* (the default) works like the big
-  button. *Toggle start / stop* starts on one press and stops on the
+  Alt (Option), Shift and Cmd (Win) with a key, or an F-key on its own. *Press to start and pause* (the default) works like the round
+  button. *Press to start and stop* starts on one press and stops on the
   next, which sends the transcript when sending is automatic. *Hold to
   record* records while the shortcut is held and stops
   when you let go; a tap shorter than 0.4 s records nothing and keeps
@@ -122,10 +123,14 @@ translation and at keeping your terms exactly as you said them.
 - **Stop** (the square button, beside it) ends the recording. It's
   always there, and usable during a recording. While a result is being
   written, it stops that instead.
-- Beside them: what's happening, and the mic on the right (a red dot
-  while it records, *Mic off* while paused). Under that, the time
-  recorded and when silence will stop it; before a recording, the
-  shortcut.
+- Beside them: what's happening, and under it the time recorded and
+  when silence will stop it; before a recording, the shortcut. The line
+  along the foot of that row is the mic's level while it records.
+- The mic in use is named at the bottom left, in the status bar. Click
+  it to pick another; the next recording uses it, and it is saved at
+  once.
+- When something goes wrong, a banner at the top says what and what to
+  do. It stays until the next thing happens, or you close it.
 - **Silence**: after 10 seconds without speech, recording stops by
   itself (Settings → Recording).
 - **Send the transcript automatically** (Settings → General, on by
@@ -138,21 +143,28 @@ translation and at keeping your terms exactly as you said them.
   another prompt and press Send again.
 - **Prompt** and **Language**, between the transcript and the result:
   the prompt says what to make of what you said (see below), and the
-  language keeps the one you spoke or translates. **Edit**, beside
-  *Prompt*, opens the picked prompt in Settings, ready to change.
+  language keeps the one you spoke or translates. Each opens a list to
+  choose from. **Edit**, beside *Prompt* (or **Edit prompts** at the
+  foot of the prompt list), opens the picked prompt in Settings, ready
+  to change.
 - **Copy**: the clipboard icon at the top right of *Transcript* and
   *Result* copies that box.
 - **Model**, at the top of the result box: picks who writes the next
   result. It lists each service you have a key for, at the model chosen
   in Settings, and every model on your local server while it is running
   (Ramble looks for it at startup, after you save settings, and every
-  30 seconds).
-- **Tokens**, in the line under the result: what the last result took,
+  30 seconds while its window is open).
+- **Tokens**, at the bottom right: what the last result took,
   as the service counted them, and the total for every result since
   Ramble started (it starts at zero each time).
-- **Settings**, the gear at the top right (in the title bar on macOS and
-  Windows), has four tabs: General, Recording, Prompts and Models.
-  **Theme** (General) is Light, Dark or *Same as the system*.
+- **Settings**, the gear at the top right, opens the settings with its
+  sections down the left: General, Recording, Prompts and Models. Its
+  buttons sit in a strip at the bottom that stays put while the page
+  scrolls: *Close* when nothing has changed; *Discard changes* and
+  *Save* once something has. The back arrow, or Escape, leaves too; with
+  changes it asks whether to save them, close without them, or keep
+  editing. **Theme** (General) is System, Light or Dark, and shows at
+  once.
 - Closing the window hides Ramble in the tray. Quit is in the tray menu.
 
 Settings are kept in `config.toml` in your config folder; the log
@@ -252,6 +264,7 @@ GitHub serves a private one's downloads only with a token.
 | `crates/core/examples/transcribe_wav.rs` | Runs a WAV file through the same path as the mic, for testing without talking; `--words` prints each word's time |
 | `crates/core/examples/headless_check.rs` | Checks a machine can run the headless build; CI runs it on Debian 13 (Linux needs glibc 2.38+, see the core's CHANGELOG) |
 | `crates/desktop` | The Slint window, tray and global shortcut; `update` (GitHub Releases) and `instance` (one copy at a time) |
+| `crates/desktop/ui` | The window: `theme` (colours, spacing, type), `controls`, `dialogs`, `transport` (record, stop, level), `window` (header and title bar) and `app` (the record page and the settings sheet) |
 | `packaging/` | `Ramble.app` (macOS) and the `.desktop` entry (Linux) |
 | `docs/instructions.md` | Examples and tips for prompts |
 
@@ -290,12 +303,19 @@ cargo run --release -p ramble-core --example transcribe_wav -- talk.wav
   app.
 - Linux: the tray icon needs a D-Bus session (StatusNotifier). Without
   one, Ramble runs with its window only.
-- Title bar: Ramble draws its own on macOS and Windows, "Ramble" in the
-  middle and Settings on the right. On macOS the system's buttons stay
-  on the left; on Windows the window has no system frame, and Ramble
-  draws minimize, maximize and close itself, with Windows 11's shadow
-  and rounded corners kept. Linux keeps the system's title bar
-  (`RAMBLE_OWN_TITLEBAR=1` draws the Windows one instead).
+- Title bar: on macOS and Windows the app draws the title bar, on the
+  window's own background; drag it to move the window, double-click it
+  to maximize. On macOS the system's buttons stay on the left; on Windows the window has no
+  system frame, and Ramble draws minimize, maximize and close itself,
+  with Windows 11's shadow and rounded corners kept. Linux keeps the
+  system's title bar above the header (`RAMBLE_OWN_TITLEBAR=1` draws
+  the Windows one instead).
+- The look takes a few things from the Nokia N9's (MeeGo Harmattan)
+  guidelines, at a desktop's size: one quiet highlight colour, switches,
+  group headers with a rule, and dialogues to choose in or to answer.
+  The title bar, the record row, the status bar and the dialogues use
+  the window's own colours. `crates/desktop/ui/theme.slint` holds every
+  colour and size.
 - Logs: each run writes `ramble.log`, and keeps the previous run's as
   `ramble.old.log`. They're in `%LOCALAPPDATA%\ramble` on Windows,
   `~/Library/Application Support/ramble` on macOS and

@@ -507,7 +507,8 @@ impl Controller {
     fn fetch_models(&self) -> Result<(), Error> {
         let sink = self.sink.clone();
         let result = models::ensure(&|file, done, total| {
-            let mb = |b: u64| b as f64 / 1_048_576.0;
+            // Decimal megabytes, as the "about 670 MB" the app quotes.
+            let mb = |b: u64| b as f64 / 1_000_000.0;
             let msg = if total > 0 {
                 format!("Downloading {file}: {:.0} of {:.0} MB", mb(done), mb(total))
             } else {

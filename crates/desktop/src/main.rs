@@ -102,6 +102,7 @@ fn main() {
         listening_since: None,
         send_after_stop: false,
         hotkey_down: false,
+        start_asked: false,
         held_since: None,
         short_tap: false,
         previous_note: None,
@@ -147,6 +148,8 @@ fn main() {
         });
     });
     ui.on_model_picked(|i| with_app(move |app| app.model_picked(i)));
+    ui.on_mic_list_wanted(|| with_app(App::refresh_devices));
+    ui.on_mic_picked(|i| with_app(move |app| app.mic_picked(i)));
     ui.on_open_model_settings(|| {
         with_app(|app| {
             app.ui.set_settings_tab(3);
@@ -300,9 +303,14 @@ fn with_app(f: impl FnOnce(&mut App) + 'static) {
 /// global shortcut needs the key and the modifiers as they are
 /// (`shortcut::capture`). Keys go on to Slint as usual whenever the
 /// field isn't listening.
+///
+/// Escape is read here too: on the settings sheet it is Cancel, and
+/// Slint hands a key only to what has the keyboard, which on a sheet
+/// just opened, or one whose focused field went with its tab, is
+/// nothing.
 fn read_shortcut_keys(ui: &MainWindow) {
     use slint::winit_030::winit::event::{ElementState, WindowEvent};
-    use slint::winit_030::winit::keyboard::ModifiersState;
+    use slint::winit_030::winit::keyboard::{Key, ModifiersState, NamedKey};
     use slint::winit_030::{EventResult, WinitWindowAccessor};
 
     let weak = ui.as_weak();
@@ -322,6 +330,12 @@ fn read_shortcut_keys(ui: &MainWindow) {
                     return EventResult::Propagate;
                 };
                 if !ui.get_capturing_shortcut() {
+                    let escape = matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                        && event.state == ElementState::Pressed
+                        && !event.repeat;
+                    if escape && ui.invoke_escape() {
+                        return EventResult::PreventDefault;
+                    }
                     return EventResult::Propagate;
                 }
                 let capture =
@@ -349,9 +363,10 @@ struct App {
     engine: Engine,
     /// The saved settings, which a recording uses.
     cfg: Config,
-    /// The settings page's edits, until Save.
+    /// The settings sheet's edits, until Save writes them or Cancel
+    /// drops them.
     draft: Config,
-    /// The draft as the page read when it last matched `cfg`: a draft
+    /// The draft as the sheet read when it last matched `cfg`: a draft
     /// that differs has unsaved changes.
     page_saved: Config,
     phase: State,
@@ -369,7 +384,7 @@ struct App {
     restart_into: Option<PathBuf>,
     /// Input devices as listed on the settings page (after "System default").
     devices: Vec<String>,
-    /// Languages as listed on the record page (after "Same as spoken").
+    /// Languages as listed on the record page (after "As spoken").
     languages: Vec<String>,
     /// Kept open: on Linux the copied text lives only as long as this.
     clipboard: Option<arboard::Clipboard>,
@@ -388,6 +403,9 @@ struct App {
     /// The shortcut is held: the OS may repeat the press, and that must
     /// not count as a new one.
     hotkey_down: bool,
+    /// The engine was asked to start and has not answered yet: `phase`
+    /// still reads `Idle`, though a recording is on its way.
+    start_asked: bool,
     /// Hold mode: when the press that started (or resumed) recording
     /// came, so the release can stop it and a short tap can be told apart.
     held_since: Option<Instant>,
@@ -480,7 +498,10 @@ impl App {
             self.languages.push(saved);
         }
         ui.set_language_labels(strings(
-            std::iter::once("Same as spoken".to_owned()).chain(self.languages.iter().cloned()),
+            std::iter::once("As spoken".to_owned()).chain(self.languages.iter().cloned()),
+        ));
+        ui.set_hotkey_mode_labels(strings(
+            HotkeyMode::ALL.iter().map(|m| m.label().to_owned()),
         ));
         self.show_quick_options();
         self.refresh_picker();
@@ -589,6 +610,7 @@ impl App {
                 self.ui.set_usage("".into());
                 self.recorded = Duration::ZERO;
                 self.send_after_stop = false;
+                self.start_asked = true;
                 self.set_status_soon("Starting…");
                 self.engine
                     .start(self.cfg.input_device.clone(), self.cfg.silence_stop_secs);
@@ -697,9 +719,9 @@ impl App {
         self.ui.set_status_is_error(true);
     }
 
-    /// The mic the next recording uses, for the indicator: the one picked
-    /// in Settings, or what "System default" is right now.
-    fn show_mic(&self) {
+    /// The mic the next recording uses, for the status bar: the one
+    /// picked (there or in Settings), or what "System default" is now.
+    pub(crate) fn show_mic(&self) {
         let name = if self.cfg.input_device.is_empty() {
             capture::default_input_name().unwrap_or_else(|| "System default".into())
         } else {
@@ -714,6 +736,8 @@ impl App {
             self.recorded += since.elapsed();
         }
         self.phase = state;
+        // Whatever was asked of the engine, this is its answer.
+        self.start_asked = false;
         // The engine has the request: its next Idle is the request's end.
         if state == State::Summarizing {
             self.summary_pending = false;
@@ -772,16 +796,17 @@ impl App {
         }
     }
 
-    /// The two lines under the meter: time recorded (pauses left out),
-    /// and how long until the silence timeout stops the session.
+    /// The line under the status: time recorded (pauses left out), and
+    /// how long until the silence timeout stops the session.
     fn update_timing(&mut self) {
         let live = self.listening_since.map_or(Duration::ZERO, |s| s.elapsed());
         self.ui
             .set_duration(mmss((self.recorded + live).as_secs() as u32).into());
         // After the time, on the same line: "0:42 · stops in 0:08 if
-        // quiet". Short: it has to fit the narrowest window.
+        // quiet". Short: it has to fit the narrowest window. Paused, the
+        // time stands alone: the status beside it already says "Paused".
         let countdown = if self.phase == State::Paused {
-            "paused".to_owned()
+            String::new()
         } else {
             let left = self.stop_after_secs.saturating_sub(self.quiet_secs);
             format!("stops in {} if quiet", mmss(left))
@@ -854,9 +879,8 @@ impl App {
                 );
                 if let Some(u) = usage {
                     self.tokens_total += u.input + u.output;
-                    self.ui.set_total_usage(
-                        format!("Total: {} tokens", grouped(self.tokens_total)).into(),
-                    );
+                    self.ui
+                        .set_total_usage(format!("{} total", grouped(self.tokens_total)).into());
                 }
                 if let Some(tray) = &self.tray {
                     tray.set_has_result(true);
@@ -1090,7 +1114,8 @@ impl App {
         } else {
             self.hotkey_down = false;
             let held_for = self.held_since.take().map(|since| since.elapsed());
-            if let flow::Release::Stop { short_tap } = flow::release(held_for, self.phase) {
+            let release = flow::release(held_for, self.phase, self.start_asked);
+            if let flow::Release::Stop { short_tap } = release {
                 self.short_tap = short_tap;
                 self.engine.stop();
             }
@@ -1157,9 +1182,9 @@ impl App {
         let words = shortcut::display(text);
         // X11 only: on Wayland, apps of its own never pass the key on.
         let from = if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            "from X11 apps"
+            "in X11 apps"
         } else {
-            "from anywhere"
+            "from any app"
         };
         match HotKey::from_str(text)
             .map_err(|e| e.to_string())
@@ -1170,11 +1195,13 @@ impl App {
             Ok(hk) => {
                 self.hotkey = Some(hk);
                 self.ui.set_shortcut_error("".into());
+                // The keys first: on a narrow window the line's end is
+                // what gets cut, and the keys are what it is for.
                 self.ui.set_hotkey_hint(
                     match self.cfg.hotkey_mode {
-                        HotkeyMode::Hold => format!("Hold {words} to record"),
-                        HotkeyMode::Toggle => format!("Start or pause {from}: {words}"),
-                        HotkeyMode::StartStop => format!("Start or stop {from}: {words}"),
+                        HotkeyMode::Hold => format!("Hold {words} to record, {from}"),
+                        HotkeyMode::Toggle => format!("{words} starts or pauses, {from}"),
+                        HotkeyMode::StartStop => format!("{words} starts or stops, {from}"),
                     }
                     .into(),
                 );
