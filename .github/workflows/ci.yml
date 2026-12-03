@@ -87,23 +87,26 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked -p ramble-core --no-deps --no-default-features --features stt,llm
 
-  # The headless build on Debian 12 (glibc 2.36, GCC 12), where Baucord
-  # runs. Built in Debian 12, so it can't need a newer C or C++ library
-  # than Debian 12 has: if ONNX Runtime's prebuilt library did, the link
-  # fails here. The ceilings below say it outright.
-  debian12-build:
+  # The headless build on Debian 13 (glibc 2.41, GCC 14), where Baucord
+  # runs. Not Debian 12: the ONNX Runtime library ort links (pyke's
+  # 1.24.2 build) calls glibc 2.38's __isoc23_strtol family, so nothing
+  # linking it runs on a glibc older than 2.38 (Debian 12 has 2.36,
+  # Ubuntu 22.04 2.35). Built in Debian 13, the binary can't need more
+  # than Debian 13 has; the ceilings below say it outright, and fail
+  # here first if a new ONNX Runtime raises the floor again.
+  debian13-build:
     runs-on: ubuntu-24.04
-    container: rust:1.95-bookworm
+    container: rust:1.95-trixie
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: debian12
+          key: debian13
       - name: Build the headless check
         run: |
           cargo build --locked --release -p ramble-core --no-default-features \
             --features stt,llm --example headless_check
-      - name: No newer C or C++ library than Debian 12's
+      - name: No newer C or C++ library than Debian 13's
         run: |
           set -euo pipefail
           BIN=target/release/examples/headless_check
@@ -111,29 +114,29 @@ jobs:
           # Highest version of $1 the binary asks for, against ceiling $2.
           check() {
             have="$(objdump -T "$BIN" | grep -oE "$1_[0-9.]+" | sed "s/^$1_//" | sort -Vu | tail -n 1)"
-            echo "$1: needs ${have:-nothing}, Debian 12 has $2"
+            echo "$1: needs ${have:-nothing}, Debian 13 has $2"
             [ -z "$have" ] || [ "$(printf '%s\n%s\n' "$have" "$2" | sort -V | tail -n 1)" = "$2" ]
           }
-          check GLIBC 2.36
-          check GLIBCXX 3.4.30
+          check GLIBC 2.41
+          check GLIBCXX 3.4.33
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: headless-check-debian12
+          name: headless-check-debian13
           path: target/release/examples/headless_check
           if-no-files-found: error
 
-  # Runs it in a bare Debian 12, as a server image would be: ONNX Runtime
+  # Runs it in a bare Debian 13, as a server image would be: ONNX Runtime
   # loads and runs, and HTTPS downloads work with the system's
   # certificates (the one package a slim image needs added).
-  debian12-run:
-    needs: debian12-build
+  debian13-run:
+    needs: debian13-build
     runs-on: ubuntu-24.04
-    container: debian:bookworm-slim
+    container: debian:trixie-slim
     steps:
       - run: apt-get update && apt-get install -y --no-install-recommends ca-certificates
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: headless-check-debian12
+          name: headless-check-debian13
       - name: Run the headless check
         env:
           RAMBLE_MODELS_DIR: ${{ runner.temp }}/models

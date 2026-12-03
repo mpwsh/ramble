@@ -250,7 +250,7 @@ GitHub serves a private one's downloads only with a token.
 |---|---|
 | `crates/core` | The engine, no UI, versioned on its own (`CHANGELOG.md`, tags `core-v…`): `capture` (cpal), `segmenter` (resample, VAD, timed segments, silence clock), `models` (download), `Transcriber` (Parakeet, word times), `session` (threads, events), `llm` (Anthropic, Gemini, and Chat Completions for OpenAI, DeepSeek and local servers), `config`. Features: `capture` (default) brings in `stt` and `llm`; a server takes `default-features = false, features = ["stt", "llm"]` |
 | `crates/core/examples/transcribe_wav.rs` | Runs a WAV file through the same path as the mic, for testing without talking; `--words` prints each word's time |
-| `crates/core/examples/headless_check.rs` | Checks a machine can run the headless build; CI runs it on Debian 12 |
+| `crates/core/examples/headless_check.rs` | Checks a machine can run the headless build; CI runs it on Debian 13 (Linux needs glibc 2.38+, see the core's CHANGELOG) |
 | `crates/desktop` | The Slint window, tray and global shortcut; `update` (GitHub Releases) and `instance` (one copy at a time) |
 | `packaging/` | `Ramble.app` (macOS) and the `.desktop` entry (Linux) |
 | `docs/instructions.md` | Examples and tips for prompts |

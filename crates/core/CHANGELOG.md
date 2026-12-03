@@ -32,7 +32,7 @@ For use without the desktop app, on a server with its own audio.
   **`LlmError::pointing_to_settings()`**: the message with the fix
   placed on a Settings page, for an app that has one.
 - **`examples/headless_check.rs`**: checks a machine can run the
-  headless build (CI runs it on Debian 12).
+  headless build (CI runs it on Debian 13).
 
 ### Changed (breaking)
 
@@ -46,11 +46,20 @@ For use without the desktop app, on a server with its own audio.
 
 ### Checked in CI
 
-On every push (`ci.yml`, jobs `debian12-build` and `debian12-run`): the
-headless build, made on Debian 12, needs no newer C library than glibc
-2.36 nor C++ library than GCC 12's; in a bare `debian:bookworm-slim`
+On every push (`ci.yml`, jobs `debian13-build` and `debian13-run`): the
+headless build, made on Debian 13, needs no newer C library than glibc
+2.41 nor C++ library than GCC 14's; in a bare `debian:trixie-slim`
 with `ca-certificates`, it downloads the voice detector over HTTPS and
 ONNX Runtime loads and runs it.
+
+### Platform floor
+
+Linux needs glibc 2.38 or newer: Debian 13, Ubuntu 24.04, Fedora 39,
+or later. The ONNX Runtime library that `ort` links (pyke's 1.24.2
+build) calls glibc 2.38's `__isoc23_strtol` family, so on Debian 12
+(glibc 2.36) or Ubuntu 22.04 (2.35) the link fails with "undefined
+symbol: __isoc23_strtoll". This comes with ONNX Runtime, not with
+ramble-core's own code.
 
 ## 0.2.4 and before
 

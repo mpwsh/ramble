@@ -1,5 +1,6 @@
 //! Checks that ramble-core works on this machine without a desktop: a
-//! server's image, say. CI runs it on Debian 12 (see ci.yml).
+//! server's image, say. CI runs it on Debian 13 (see ci.yml). Linux
+//! needs glibc 2.38 or newer, for ONNX Runtime.
 //!
 //!     cargo run -p ramble-core --no-default-features --features stt,llm \
 //!         --example headless_check [-- --speech]
