@@ -1,32 +1,55 @@
 [package]
 name = "ramble-core"
-version.workspace = true
+# Its own version, apart from the app's: other projects pin it by the
+# `core-v<version>` tag (see CHANGELOG.md).
+version = "0.3.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Mic capture, voice activity, local transcription and LLM summaries for ramble"
+description = "Voice activity, local transcription and LLM requests for ramble, with optional mic capture"
+
+[features]
+default = ["capture"]
+## The microphone and the `Engine` that runs a recording session, as the
+## desktop app uses it. Brings in everything else.
+capture = ["stt", "llm", "dep:cpal", "dep:crossbeam-channel"]
+## Local speech to text: model downloads (`models`), resampling and voice
+## activity (`segmenter`), Parakeet (`Transcriber`).
+stt = ["net", "dep:transcribe-rs", "dep:ort", "dep:rubato", "dep:sha2"]
+## LLM requests (`llm`): Anthropic, Google, Chat Completions.
+llm = ["net", "dep:serde_json"]
+## The HTTP client both use (`net`). On with either; not useful alone.
+net = ["dep:ureq"]
 
 [dependencies]
 log.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-crossbeam-channel.workspace = true
-cpal = "0.18"
-rubato = "0.16"
-transcribe-rs = { version = "0.3.12", features = ["onnx", "vad-silero"] }
+serde_json = { workspace = true, optional = true }
+crossbeam-channel = { workspace = true, optional = true }
+cpal = { version = "0.18", optional = true }
+rubato = { version = "0.16", optional = true }
+transcribe-rs = { version = "0.3.12", features = ["onnx", "vad-silero"], optional = true }
 # platform-verifier: the system's certificate store (see net.rs).
-ureq = { version = "3.5", features = ["json", "platform-verifier"] }
+ureq = { version = "3.5", features = ["json", "platform-verifier"], optional = true }
 toml = "0.9"
 dirs = "6"
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 thiserror = "2"
 # transcribe-rs 0.3.12 asks for ort ^2.0.0-rc.12, but rc.15 changed
 # `Session::builder` and breaks it: hold ort where transcribe-rs builds.
-ort = "=2.0.0-rc.12"
+ort = { version = "=2.0.0-rc.12", optional = true }
 
 [dev-dependencies]
 hound = "3.5"
 env_logger = "0.11"
+
+[[example]]
+name = "transcribe_wav"
+required-features = ["stt"]
+
+[[example]]
+name = "headless_check"
+required-features = ["stt"]
 
 [lints.rust]
 # A library: the server will build on it too.

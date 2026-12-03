@@ -1,0 +1,130 @@
+// The recorder's own parts: the record and stop buttons, the mic level,
+// and the mic's name in the header.
+
+import { Icon, IconSet, IconDisplay } from "@lucide";
+import { Theme, Type } from "theme.slint";
+import { Pressable, Tip } from "controls.slint";
+
+// Where a recording is: main.rs sets it from the engine's state.
+export enum Phase { idle, preparing, listening, paused, finishing, summarizing }
+
+// The round button: start, pause, resume. The highlight colour with a
+// dot at rest; red with two bars while the mic is open, and only then.
+export component RecordButton inherits Pressable {
+    in property <Phase> phase;
+    property <bool> busy: phase == Phase.preparing || phase == Phase.finishing
+        || phase == Phase.summarizing;
+    property <bool> live: phase == Phase.listening;
+    property <string> name: root.live ? "Pause"
+        : root.phase == Phase.paused ? "Resume recording"
+        : root.busy ? "Working" : "Start recording";
+
+    width: 56px;
+    height: 56px;
+    border-radius: self.width / 2;
+    enabled: !root.busy;
+    ring-outset: 4px;
+    background: root.live
+        ? (root.pressed ? Theme.live-pressed : root.hovered ? Theme.live-hover : Theme.live)
+        : root.busy ? Theme.off-fill
+        : (root.pressed ? Theme.accent-pressed
+            : root.hovered ? Theme.accent-hover : Theme.accent);
+    animate background { duration: 150ms; easing: ease-out; }
+    transform-scale: root.pressed ? 0.96 : 1.0;
+    animate transform-scale { duration: 150ms; easing: ease-out; }
+    accessible-label: root.name;
+
+    // A dot to record or resume, two bars to pause: both drawn, the
+    // one not in use faded and shrunk away, so one turns into the other.
+    Rectangle {
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: root.busy ? Theme.off-text : white;
+        opacity: root.live ? 0 : 1.0;
+        transform-scale: root.live ? 0.25 : 1.0;
+        animate opacity, transform-scale {
+            duration: 300ms;
+            easing: cubic-bezier(0.2, 0, 0, 1);
+        }
+    }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 5px;
+        opacity: root.live ? 1.0 : 0;
+        transform-scale: root.live ? 1.0 : 0.25;
+        animate opacity, transform-scale {
+            duration: 300ms;
+            easing: cubic-bezier(0.2, 0, 0, 1);
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle { width: 6px; height: 20px; border-radius: 2px; background: white; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle { width: 6px; height: 20px; border-radius: 2px; background: white; }
+        }
+    }
+    Tooltip {
+        Tip { text: root.name; }
+    }
+}
+
+// Ends the session, or gives up on a result being written. Quieter
+// than the record button: a grey disc with a square, beside it.
+export component StopButton inherits Pressable {
+    /// What stopping stops: "Stop recording".
+    in property <string> label: "Stop recording";
+
+    width: 40px;
+    height: 40px;
+    border-radius: self.width / 2;
+    ring-outset: 4px;
+    background: !root.enabled ? Theme.off-fill
+        : root.pressed ? Theme.control-pressed
+        : root.hovered ? Theme.control-hover : Theme.control;
+    // A filled disc, no ring: the square inside says what it is.
+    animate background { duration: 120ms; easing: ease-out; }
+    transform-scale: root.pressed ? 0.96 : 1.0;
+    animate transform-scale { duration: 150ms; easing: ease-out; }
+    accessible-label: root.label;
+
+    Rectangle {
+        width: 13px;
+        height: 13px;
+        border-radius: 3px;
+        background: root.enabled ? Theme.text : Theme.off-text;
+    }
+    Tooltip {
+        Tip { text: root.label; }
+    }
+}
+
+// The mic level, along the toolbar's top edge: a rule at rest, and
+// while the mic is open a bar of the highlight colour that grows from
+// the left. The fill is scaled, not resized, so nothing is laid out
+// again as it moves.
+export component LevelMeter inherits Rectangle {
+    in property <float> level;
+    in property <bool> active;
+
+    height: 4px;
+    accessible-role: progress-indicator;
+    accessible-label: "Microphone level";
+    accessible-value: root.active ? round(clamp(root.level, 0, 1) * 100) + "%" : "off";
+
+    // The bar's bottom edge: the meter fills up from it.
+    Rectangle {
+        y: root.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+    }
+    Rectangle {
+        x: 0;
+        background: root.active ? Theme.accent : transparent;
+        transform-origin: { x: 0, y: self.height / 2 };
+        transform-scale-x: clamp(root.level, 0, 1);
+        animate transform-scale-x { duration: 90ms; easing: ease-out; }
+    }
+}

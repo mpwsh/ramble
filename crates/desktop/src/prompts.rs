@@ -9,9 +9,8 @@ use crate::App;
 impl App {
     // ── Settings → Prompts ──
 
-    /// "Edit" beside the Prompt picker: Settings → Prompts, with the
-    /// picked prompt open. Unsaved edits on the page stay; the prompt is
-    /// found in them by name.
+    /// "Edit prompts" in the Prompt dialogue: Settings → Prompts, with
+    /// the picked prompt open.
     pub(crate) fn edit_prompt(&mut self) {
         self.ui.set_settings_tab(2);
         self.ui.set_settings_open(true);
@@ -101,7 +100,7 @@ impl App {
 
     /// Puts the built-in prompts back as they came: edited ones get
     /// their text back, deleted ones return at the end. Prompts of your
-    /// own stay. Discard changes undoes it.
+    /// own stay. Cancel undoes it.
     pub(crate) fn prompts_restore(&mut self) {
         for builtin in Prompt::builtins() {
             match self
@@ -119,9 +118,9 @@ impl App {
         self.show_prompt_editor(i);
         self.show_dirty();
         if self.ui.get_settings_dirty() {
-            self.note("Built-in prompts restored. Save to keep them");
+            self.note("Built-in prompts restored");
         } else {
-            self.note("The built-in prompts are already as they came");
+            self.note("The built-in prompts are as they came");
         }
     }
 

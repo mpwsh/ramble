@@ -1,5 +1,7 @@
-//! The engine's error type. Every variant carries a message written for
-//! the person using the app: the UI shows `to_string()` as it is.
+//! The engine's error type. Every variant's `to_string()` is a message a
+//! person can read as it is, without naming an app or its screens: an
+//! app that has a Settings page points there with
+//! [`Error::pointing_to_settings`].
 
 use std::fmt;
 
@@ -26,9 +28,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
-/// A summary or model-list failure, worded for where it is shown: the
-/// status line says where to fix it ("… Check it in Settings."), the
-/// settings page, being that place, doesn't.
+/// An LLM request or model-list failure: what happened, and what to
+/// change ("… Check the API key."), if anything. An app shows
+/// [`pointing_to_settings`](Self::pointing_to_settings) where the fix
+/// is on its Settings page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmError {
     what: String,
@@ -45,8 +48,8 @@ impl LlmError {
         }
     }
 
-    /// A failure fixed in Settings: `what` happened, `fix` is what to do
-    /// there, without "in Settings" and without a full stop.
+    /// A failure fixed by changing a setting: `what` happened, `fix` is
+    /// what to change ("Check the API key"), without a full stop.
     pub fn fix_in_settings(what: impl Into<String>, fix: impl Into<String>) -> Self {
         Self {
             what: what.into(),
@@ -54,10 +57,11 @@ impl LlmError {
         }
     }
 
-    /// The message for the settings page itself.
-    pub fn on_settings_page(&self) -> String {
+    /// The message with the fix placed on a Settings page ("… Check the
+    /// API key in Settings."), for an app's status line.
+    pub fn pointing_to_settings(&self) -> String {
         match &self.fix_in_settings {
-            Some(fix) => format!("{} {fix}.", self.what),
+            Some(fix) => format!("{} {fix} in Settings.", self.what),
             None => self.what.clone(),
         }
     }
@@ -66,7 +70,7 @@ impl LlmError {
 impl fmt::Display for LlmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.fix_in_settings {
-            Some(fix) => write!(f, "{} {fix} in Settings.", self.what),
+            Some(fix) => write!(f, "{} {fix}.", self.what),
             None => f.write_str(&self.what),
         }
     }
@@ -74,7 +78,17 @@ impl fmt::Display for LlmError {
 
 impl Error {
     /// An [`Error::Llm`] with nothing to change in Settings.
+    #[cfg(feature = "llm")]
     pub(crate) fn llm(what: impl Into<String>) -> Self {
         Self::Llm(LlmError::plain(what))
+    }
+
+    /// The message, with an LLM error's fix placed on a Settings page
+    /// (see [`LlmError::pointing_to_settings`]); others as they are.
+    pub fn pointing_to_settings(&self) -> String {
+        match self {
+            Self::Llm(e) => e.pointing_to_settings(),
+            other => other.to_string(),
+        }
     }
 }

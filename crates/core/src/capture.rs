@@ -144,7 +144,7 @@ fn cannot_open(device_name: &str, e: &cpal::Error) -> Error {
     log::warn!("opening {device_name}: {e} ({:?})", e.kind());
     Error::Audio(match e.kind() {
         cpal::ErrorKind::PermissionDenied => format!(
-            "Ramble may not use {device_name}. Allow it in your system's privacy \
+            "This app may not use {device_name}. Allow it in your system's privacy \
              settings, then record again."
         ),
         cpal::ErrorKind::DeviceBusy => format!(
@@ -156,7 +156,7 @@ fn cannot_open(device_name: &str, e: &cpal::Error) -> Error {
         ),
         _ => format!(
             "Could not open {device_name}. Pick another microphone in Settings, or \
-             restart Ramble and record again."
+             restart the app and record again."
         ),
     })
 }
@@ -195,7 +195,7 @@ fn open(name: &str, tx: Sender<Chunk>) -> Result<Opened, Error> {
         other => {
             log::warn!("{device_name}: sample format {other}");
             return Err(Error::Audio(format!(
-                "Ramble can't read audio from {device_name}. Pick another microphone in Settings."
+                "Can't read audio from {device_name}. Pick another microphone in Settings."
             )));
         }
     }

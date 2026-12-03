@@ -1,6 +1,8 @@
 //! Runs a WAV file through the same path as the microphone: resampling,
-//! voice detection, segmenting, Parakeet. Prints each segment as it
-//! closes, with timings, then the whole transcript.
+//! voice detection, segmenting, Parakeet. Prints each segment with where
+//! it starts in the file and how long it took, then the whole
+//! transcript. `--words` adds each word's time. Needs only the `stt`
+//! feature, so it also shows the headless use.
 //!
 //!     cargo run --release -p ramble-core --example transcribe_wav -- talk.wav
 //!
@@ -9,21 +11,22 @@
 
 use std::time::Instant;
 
-use ramble_core::models;
 use ramble_core::segmenter::{RATE, Segmenter, To16k, best_vad, smoothed};
-use transcribe_rs::onnx::Quantization;
-use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
+use ramble_core::{Transcriber, models};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,ort=warn,transcribe_rs=warn"),
     )
     .init();
-    let path = std::env::args()
-        .nth(1)
-        .ok_or("usage: transcribe_wav <file.wav>")?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let words = args.iter().any(|a| a == "--words");
+    let path = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .ok_or("usage: transcribe_wav <file.wav> [--words]")?;
 
-    let mut reader = hound::WavReader::open(&path)?;
+    let mut reader = hound::WavReader::open(path)?;
     let spec = reader.spec();
     let channels = usize::from(spec.channels);
     let samples: Vec<f32> = match spec.sample_format {
@@ -50,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         models::ensure(&|f, done, total| eprintln!("{f}: {done}/{total}"))?;
     }
     let t = Instant::now();
-    let mut model = ParakeetModel::load(&models::parakeet_dir(), &Quantization::Int8)?;
+    let mut transcriber = Transcriber::load(&models::parakeet_dir())?;
     println!("model loaded in {:.1?}", t.elapsed());
 
     let mut resampler = To16k::new(spec.sample_rate)?;
@@ -65,17 +68,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     segments.extend(segmenter.push(&tail));
     segments.extend(segmenter.finish());
 
-    let params = ParakeetParams::default();
     let mut all = Vec::new();
     let mut audio_secs = 0.0;
     let started = Instant::now();
     for (i, seg) in segments.iter().enumerate() {
-        let secs = seg.len() as f32 / RATE as f32;
+        let at = seg.start_sample as f32 / RATE as f32;
+        let secs = seg.samples.len() as f32 / RATE as f32;
         audio_secs += secs;
         let t = Instant::now();
-        let text = model.transcribe_with(seg, &params)?.text.trim().to_owned();
-        println!("[{i}] {secs:.1} s in {:.2?}: {text}", t.elapsed());
-        all.push(text);
+        let heard = transcriber.transcribe(&seg.samples)?;
+        println!(
+            "[{i}] at {at:.2} s, {secs:.1} s in {:.2?}: {}",
+            t.elapsed(),
+            heard.text
+        );
+        if words {
+            let offset_ms = seg.start_sample * 1000 / u64::from(RATE);
+            for w in &heard.words {
+                let start = offset_ms + u64::from(w.start_ms);
+                let end = offset_ms + u64::from(w.end_ms);
+                println!("      {start:>7} … {end:>7} ms  {}", w.text);
+            }
+        }
+        all.push(heard.text);
     }
     println!(
         "\n{} segments, {audio_secs:.1} s of speech in {:.1?}\n\n{}",
