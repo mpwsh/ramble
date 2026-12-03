@@ -192,7 +192,7 @@ called *My instructions*, on top of the task it was used with.
 
 ## Build from source
 
-Rust 1.88 or newer (edition 2024). The first build downloads ONNX
+Rust 1.95 or newer (edition 2024). The first build downloads ONNX
 Runtime and links it into the binary, so `ramble` needs no separate
 install (on Windows, `DirectML.dll` sits beside it).
 
@@ -248,8 +248,9 @@ GitHub serves a private one's downloads only with a token.
 
 | Path | What |
 |---|---|
-| `crates/core` | The engine, no UI: `capture` (cpal), `segmenter` (resample, VAD, silence clock), `models` (download), `session` (threads, events), `llm` (Anthropic, Gemini, and Chat Completions for OpenAI, DeepSeek and local servers), `config` |
-| `crates/core/examples/transcribe_wav.rs` | Runs a WAV file through the same path as the mic, for testing without talking |
+| `crates/core` | The engine, no UI, versioned on its own (`CHANGELOG.md`, tags `core-v…`): `capture` (cpal), `segmenter` (resample, VAD, timed segments, silence clock), `models` (download), `Transcriber` (Parakeet, word times), `session` (threads, events), `llm` (Anthropic, Gemini, and Chat Completions for OpenAI, DeepSeek and local servers), `config`. Features: `capture` (default) brings in `stt` and `llm`; a server takes `default-features = false, features = ["stt", "llm"]` |
+| `crates/core/examples/transcribe_wav.rs` | Runs a WAV file through the same path as the mic, for testing without talking; `--words` prints each word's time |
+| `crates/core/examples/headless_check.rs` | Checks a machine can run the headless build; CI runs it on Debian 12 |
 | `crates/desktop` | The Slint window, tray and global shortcut; `update` (GitHub Releases) and `instance` (one copy at a time) |
 | `packaging/` | `Ramble.app` (macOS) and the `.desktop` entry (Linux) |
 | `docs/instructions.md` | Examples and tips for prompts |

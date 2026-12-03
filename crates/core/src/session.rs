@@ -21,16 +21,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded, never, select, unbounded};
-use transcribe_rs::onnx::Quantization;
-use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
 use transcribe_rs::vad::Vad;
 
-use crate::Error;
 use crate::capture::{self, Chunk};
 use crate::config::{Config, MIN_SILENCE_STOP_SECS};
 use crate::llm;
 use crate::models;
 use crate::segmenter::{Segmenter, To16k, best_vad, smoothed};
+use crate::{Error, Transcriber};
 
 /// Where the engine is; each change arrives as [`Event::State`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,19 +229,14 @@ enum Job {
 }
 
 /// Loads Parakeet from the models folder.
-fn load_model() -> Result<ParakeetModel, String> {
-    let started = Instant::now();
-    let model = ParakeetModel::load(&models::parakeet_dir(), &Quantization::Int8)
-        .map_err(|e| e.to_string())?;
-    log::info!("Parakeet loaded in {:.1?}", started.elapsed());
-    Ok(model)
+fn load_model() -> Result<Transcriber, Error> {
+    Transcriber::load(&models::parakeet_dir())
 }
 
 /// Owns the model; transcribes segments in order.
 fn stt_worker(rx: &Receiver<Job>, sink: &Sink) {
-    let mut model: Option<ParakeetModel> = None;
+    let mut model: Option<Transcriber> = None;
     let mut pieces = 0usize;
-    let params = ParakeetParams::default();
     for job in rx {
         match job {
             Job::Begin(reply) => {
@@ -270,25 +263,20 @@ fn stt_worker(rx: &Receiver<Job>, sink: &Sink) {
             }
             Job::Segment(samples) => {
                 let Some(m) = model.as_mut() else { continue };
-                let started = Instant::now();
-                match m.transcribe_with(&samples, &params) {
-                    Ok(r) => {
-                        let text = r.text.trim().to_owned();
-                        log::debug!(
-                            "{:.1} s of audio in {:.2?}: {text:?}",
-                            samples.len() as f32 / 16_000.0,
-                            started.elapsed()
-                        );
-                        if !text.is_empty() {
+                match m.transcribe(&samples) {
+                    // The words' times are for callers that place them;
+                    // the app keeps the text.
+                    Ok(heard) => {
+                        if !heard.text.is_empty() {
                             pieces += 1;
-                            sink(Event::Text(text));
+                            sink(Event::Text(heard.text));
                         }
                     }
                     Err(e) => {
                         log::error!("transcribing a segment: {e}");
                         sink(Event::Error(
-                            "Part of the recording could not be transcribed. Restart Ramble \
-                             if it keeps happening."
+                            "Part of the recording could not be transcribed. If it keeps \
+                             happening, restart the app."
                                 .into(),
                         ));
                     }
@@ -507,7 +495,7 @@ impl Controller {
             Err(e) => {
                 // The message is for the window; the detail, for the log.
                 log::warn!("could not start recording: {e:?}");
-                self.emit(Event::Error(e.to_string()));
+                self.emit(Event::Error(e.pointing_to_settings()));
                 self.emit(Event::State(State::Idle));
                 None
             }
@@ -575,7 +563,7 @@ impl Controller {
         let (tx, rx) = bounded(1);
         let _ = self.stt.send(Job::Begin(tx));
         rx.recv()
-            .map_err(|_| Error::Stt("Transcription stopped working. Restart Ramble.".into()))?
+            .map_err(|_| Error::Stt("Transcription stopped working. Restart the app.".into()))?
             .map_err(Error::Stt)?;
         self.open_mic(input_device)
     }
@@ -605,7 +593,7 @@ impl Controller {
     fn feed(&self, live: &mut Live, stop_after_secs: u32, samples: &[f32]) -> bool {
         let audio = live.resampler.push(samples);
         for seg in live.segmenter.push(audio) {
-            let _ = self.stt.send(Job::Segment(seg));
+            let _ = self.stt.send(Job::Segment(seg.samples));
         }
         if live.last_level.elapsed() >= Duration::from_millis(100) {
             live.last_level = Instant::now();
@@ -637,16 +625,16 @@ impl Controller {
             if let Chunk::Samples(s) = chunk {
                 let audio = resampler.push(&s);
                 for seg in segmenter.push(audio) {
-                    let _ = self.stt.send(Job::Segment(seg));
+                    let _ = self.stt.send(Job::Segment(seg.samples));
                 }
             }
         }
         let tail = resampler.flush();
         for seg in segmenter.push(&tail) {
-            let _ = self.stt.send(Job::Segment(seg));
+            let _ = self.stt.send(Job::Segment(seg.samples));
         }
         if let Some(seg) = segmenter.finish() {
-            let _ = self.stt.send(Job::Segment(seg));
+            let _ = self.stt.send(Job::Segment(seg.samples));
         }
         *self.vad.borrow_mut() = Some(segmenter.into_vad());
     }
@@ -682,7 +670,7 @@ impl Controller {
             }
             Err(e) => {
                 log::warn!("could not resume: {e:?}");
-                self.emit(Event::Error(e.to_string()));
+                self.emit(Event::Error(e.pointing_to_settings()));
                 false
             }
         }
@@ -728,7 +716,7 @@ impl Controller {
         let request = match request {
             Ok(request) => request,
             Err(e) => {
-                self.emit(Event::Error(e.to_string()));
+                self.emit(Event::Error(e.pointing_to_settings()));
                 self.emit(Event::State(State::Idle));
                 return None;
             }
@@ -749,7 +737,7 @@ impl Controller {
             Err(e) => {
                 log::error!("starting the request's thread: {e}");
                 self.emit(Event::Error(
-                    "Could not send the transcript. Restart Ramble and run it again.".into(),
+                    "Could not send the transcript. Restart the app and run it again.".into(),
                 ));
                 self.emit(Event::State(State::Idle));
                 None
@@ -775,7 +763,7 @@ impl Controller {
                 }));
                 self.emit(Event::Result { text, usage });
             }
-            Err(e) => self.emit(Event::Error(e.to_string())),
+            Err(e) => self.emit(Event::Error(e.pointing_to_settings())),
         }
         self.emit(Event::State(State::Idle));
     }

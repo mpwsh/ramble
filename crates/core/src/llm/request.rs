@@ -68,9 +68,9 @@ impl Request {
             Some(key) => key,
             None if !provider.needs_key() => String::new(),
             None => {
-                return Err(Error::llm(format!(
-                    "Add your {} API key in Settings, then run it again.",
-                    provider.label()
+                return Err(Error::Llm(crate::LlmError::fix_in_settings(
+                    format!("No {} API key is set.", provider.label()),
+                    "Add one",
                 )));
             }
         };

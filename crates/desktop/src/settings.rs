@@ -255,7 +255,7 @@ impl App {
             // Shown on the settings page itself: no "in Settings" there.
             // Shown on the settings page itself: no "in Settings" there.
             Err(ramble_core::Error::Llm(e)) => {
-                self.ui.set_model_error(e.on_settings_page().into());
+                self.ui.set_model_error(e.to_string().into());
             }
             Err(e) => self.ui.set_model_error(e.to_string().into()),
         }

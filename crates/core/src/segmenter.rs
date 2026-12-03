@@ -2,10 +2,11 @@
 //! voice activity detection, and the silence clock that ends a
 //! recording by itself.
 //!
-//! A segment is one stretch of speech between pauses (VAD hangover,
-//! ~0.75 s), cut at [`MAX_SEGMENT_SECS`] if the speaker never pauses.
-//! Each segment is transcribed as soon as it closes, which is what
-//! makes the transcript appear while you talk.
+//! A [`Segment`] is one stretch of speech between pauses (VAD
+//! hangover, ~0.75 s), cut at the segmenter's maximum length
+//! ([`DEFAULT_MAX_SEGMENT_SECS`] unless set) if the speaker never
+//! pauses. Each segment is transcribed as soon as it closes, which is
+//! what makes the transcript appear while you talk.
 
 use std::mem;
 
@@ -19,8 +20,9 @@ pub const RATE: u32 = 16_000;
 /// 30 ms at 16 kHz: Silero's frame.
 pub const FRAME: usize = 480;
 const FRAMES_PER_SEC: f32 = RATE as f32 / FRAME as f32;
-/// A segment longer than this is cut even mid-speech.
-pub const MAX_SEGMENT_SECS: f32 = 30.0;
+/// A segment longer than this is cut even mid-speech, unless
+/// [`Segmenter::max_segment_secs`] says otherwise.
+pub const DEFAULT_MAX_SEGMENT_SECS: f32 = 30.0;
 /// Shorter "speech" is a click or a cough: dropped.
 const MIN_SEGMENT_SECS: f32 = 0.3;
 
@@ -40,24 +42,41 @@ pub fn smoothed(inner: Box<dyn Vad>) -> Box<dyn Vad> {
     ))
 }
 
-/// Silero when its model is on disk and answers a test frame (a wrong
-/// or damaged file fails there, not at load); else the energy detector.
-/// Not yet smoothed: see [`smoothed`].
+/// Silero, from [`models::silero_path`](crate::models::silero_path),
+/// once it has answered a test frame (a wrong or damaged file fails
+/// there, not at load). Not yet smoothed: see [`smoothed`].
+///
+/// # Errors
+///
+/// [`Error::Stt`] when the model is missing or damaged, or ONNX Runtime
+/// can't run it.
+pub fn silero_vad() -> Result<Box<dyn Vad>, Error> {
+    let path = crate::models::silero_path();
+    let mut vad = SileroVad::new(&path, 0.4).map_err(|e| {
+        Error::Stt(format!(
+            "Could not load the voice detector from {}: {e}",
+            path.display()
+        ))
+    })?;
+    vad.is_speech(&[0.0; FRAME])
+        .map_err(|e| Error::Stt(format!("The voice detector failed its test frame: {e}")))?;
+    vad.reset();
+    Ok(Box::new(vad))
+}
+
+/// [`silero_vad`] when it loads; else the energy detector, which needs
+/// no model. Not yet smoothed: see [`smoothed`].
 pub fn best_vad() -> Box<dyn Vad> {
-    let probe = vec![0.0f32; FRAME];
-    match SileroVad::new(crate::models::silero_path(), 0.4) {
-        Ok(mut v) => match v.is_speech(&probe) {
-            Ok(_) => {
-                v.reset();
-                log::info!("voice detection: Silero VAD");
-                return Box::new(v);
-            }
-            Err(e) => log::warn!("Silero VAD failed its test frame ({e})"),
-        },
-        Err(e) => log::info!("Silero VAD unavailable ({e})"),
+    match silero_vad() {
+        Ok(vad) => {
+            log::info!("voice detection: Silero VAD");
+            vad
+        }
+        Err(e) => {
+            log::info!("{e}; voice detection: energy detector");
+            Box::new(AdaptiveEnergyVad::default())
+        }
     }
-    log::info!("voice detection: energy detector");
-    Box::new(AdaptiveEnergyVad::default())
 }
 
 /// Device rate → 16 kHz mono. Its buffers are reused from one push to
@@ -141,33 +160,64 @@ impl To16k {
     }
 }
 
+/// One stretch of speech, 16 kHz mono.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    /// Where the segment starts in everything given to this segmenter,
+    /// counted in 16 kHz samples from the first: divide by [`RATE`] for
+    /// seconds. Includes the audio kept from just before the voice was
+    /// detected, so two segments with a short pause between them can
+    /// overlap by up to that much (0.45 s).
+    pub start_sample: u64,
+    /// The audio.
+    pub samples: Vec<f32>,
+}
+
 /// 16 kHz audio in, closed speech segments out, plus the silence clock.
 pub struct Segmenter {
     vad: Box<dyn Vad>,
     frame: Vec<f32>,
     current: Vec<f32>,
+    /// Where `current` starts, in samples since the first push.
+    current_start: u64,
+    /// Samples taken in whole frames so far: where the next frame starts.
+    position: u64,
     /// Samples at the head of `current` that came from before the onset.
     prefill_len: usize,
     in_speech: bool,
     /// Frames since the VAD last said "speech".
     quiet_frames: u64,
     level: f32,
+    /// A segment this long is cut, in samples.
+    max_samples: usize,
 }
 
 impl Segmenter {
     /// A segmenter deciding speech with `vad`, which must take
-    /// [`FRAME`]-sample frames (wrap it with [`smoothed`] first).
+    /// [`FRAME`]-sample frames (wrap it with [`smoothed`] first). It
+    /// cuts segments at [`DEFAULT_MAX_SEGMENT_SECS`].
     pub fn new(vad: Box<dyn Vad>) -> Self {
         debug_assert_eq!(vad.frame_size(), FRAME);
         Self {
             vad,
             frame: Vec::with_capacity(FRAME),
             current: Vec::new(),
+            current_start: 0,
+            position: 0,
             prefill_len: 0,
             in_speech: false,
             quiet_frames: 0,
             level: 0.0,
+            max_samples: secs_to_samples(DEFAULT_MAX_SEGMENT_SECS),
         }
+    }
+
+    /// Cuts segments at `secs` instead, even mid-speech. Values under
+    /// 1 s are taken as 1 s.
+    #[must_use]
+    pub fn max_segment_secs(mut self, secs: f32) -> Self {
+        self.max_samples = secs_to_samples(secs.max(1.0));
+        self
     }
 
     /// The voice detector, back, for the next recording to reuse (after
@@ -177,7 +227,7 @@ impl Segmenter {
     }
 
     /// Feeds 16 kHz audio; returns the segments that closed.
-    pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+    pub fn push(&mut self, samples: &[f32]) -> Vec<Segment> {
         let mut closed = Vec::new();
         let mut rest = samples;
         while !rest.is_empty() {
@@ -197,7 +247,14 @@ impl Segmenter {
         closed
     }
 
-    fn on_frame(&mut self, frame: &[f32]) -> Option<Vec<f32>> {
+    /// One frame, which starts at `self.position`.
+    fn on_frame(&mut self, frame: &[f32]) -> Option<Segment> {
+        let closed = self.decide(frame);
+        self.position += frame.len() as u64;
+        closed
+    }
+
+    fn decide(&mut self, frame: &[f32]) -> Option<Segment> {
         self.level = rms(frame);
         let speech = match self.vad.is_speech(frame) {
             Ok(s) => s,
@@ -210,14 +267,18 @@ impl Segmenter {
             self.quiet_frames = 0;
             if !self.in_speech {
                 self.in_speech = true;
+                // The frames just before this one, back to back.
                 self.current = self.vad.drain_prefill();
                 self.prefill_len = self.current.len();
+                self.current_start = self.position.saturating_sub(self.prefill_len as u64);
             }
             self.current.extend_from_slice(frame);
-            if self.current.len() as f32 >= MAX_SEGMENT_SECS * RATE as f32 {
-                // Still talking: cut here and carry on in a new segment.
+            if self.current.len() >= self.max_samples {
+                // Still talking: cut here and carry on in a new segment,
+                // which starts with the next frame.
                 let seg = self.take(0);
                 self.prefill_len = 0;
+                self.current_start = self.position + frame.len() as u64;
                 return seg;
             }
             None
@@ -235,14 +296,17 @@ impl Segmenter {
 
     /// The open segment, unless what it holds of actual voice (less the
     /// prefill and `tail` samples of trailing pause) is too short.
-    fn take(&mut self, tail: usize) -> Option<Vec<f32>> {
-        let seg = mem::take(&mut self.current);
-        let voiced = seg.len().saturating_sub(self.prefill_len + tail);
-        (voiced as f32 >= MIN_SEGMENT_SECS * RATE as f32).then_some(seg)
+    fn take(&mut self, tail: usize) -> Option<Segment> {
+        let samples = mem::take(&mut self.current);
+        let voiced = samples.len().saturating_sub(self.prefill_len + tail);
+        (voiced >= secs_to_samples(MIN_SEGMENT_SECS)).then_some(Segment {
+            start_sample: self.current_start,
+            samples,
+        })
     }
 
     /// The open segment, at the end of a recording.
-    pub fn finish(&mut self) -> Option<Vec<f32>> {
+    pub fn finish(&mut self) -> Option<Segment> {
         if self.in_speech {
             self.current.append(&mut self.frame);
         }
@@ -303,6 +367,10 @@ impl Vad for AdaptiveEnergyVad {
     }
 }
 
+fn secs_to_samples(secs: f32) -> usize {
+    (secs * RATE as f32) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,7 +393,7 @@ mod tests {
         closed.extend(s.push(&tone(2.0, 0.3)));
         closed.extend(s.push(&tone(1.5, 0.0)));
         assert_eq!(closed.len(), 1);
-        let secs = closed[0].len() as f32 / RATE as f32;
+        let secs = closed[0].samples.len() as f32 / RATE as f32;
         // 2 s of tone, plus prefill and hangover.
         assert!((2.0..3.5).contains(&secs), "segment was {secs} s");
         assert!(s.quiet_secs() > 0.5);
@@ -334,9 +402,67 @@ mod tests {
     #[test]
     fn long_speech_is_cut() {
         let mut s = segmenter();
-        let closed = s.push(&tone(MAX_SEGMENT_SECS + 5.0, 0.3));
+        let closed = s.push(&tone(DEFAULT_MAX_SEGMENT_SECS + 5.0, 0.3));
         assert_eq!(closed.len(), 1);
         assert!(s.finish().is_some(), "the rest stays open until the end");
+    }
+
+    #[test]
+    fn a_shorter_maximum_cuts_sooner_and_the_pieces_follow_on() {
+        let mut s = segmenter().max_segment_secs(12.0);
+        let mut closed = s.push(&tone(1.0, 0.0));
+        closed.extend(s.push(&tone(30.0, 0.3)));
+        closed.extend(s.finish());
+        let lengths: Vec<u64> = closed.iter().map(|c| c.samples.len() as u64).collect();
+        assert_eq!(closed.len(), 3, "lengths {lengths:?}");
+        assert_eq!(closed[0].samples.len(), secs_to_samples(12.0));
+        for pair in closed.windows(2) {
+            let end = pair[0].start_sample + pair[0].samples.len() as u64;
+            assert_eq!(
+                pair[1].start_sample, end,
+                "a cut piece starts where the last ended"
+            );
+        }
+    }
+
+    #[test]
+    fn a_segment_starts_where_its_audio_was_in_the_stream() {
+        let mut s = segmenter();
+        // Pushed in uneven pieces, as audio arrives.
+        let mut stream = tone(2.0, 0.0);
+        stream.extend(tone(1.5, 0.3));
+        stream.extend(tone(1.5, 0.0));
+        let speech_starts = secs_to_samples(2.0);
+        let mut closed = Vec::new();
+        for piece in stream.chunks(1234) {
+            closed.extend(s.push(piece));
+        }
+        assert_eq!(closed.len(), 1);
+        let seg = &closed[0];
+        // It starts a little before the voice (the prefill)…
+        let lead = speech_starts as u64 - seg.start_sample;
+        assert!(lead <= (PREFILL_FRAMES * FRAME) as u64, "lead {lead}");
+        // …and its samples are the stream's own, from there.
+        let at = seg.start_sample as usize;
+        assert_eq!(seg.samples[..], stream[at..at + seg.samples.len()]);
+    }
+
+    #[test]
+    fn segments_later_in_the_stream_count_from_its_start() {
+        let mut s = segmenter();
+        let mut stream = tone(1.0, 0.0);
+        stream.extend(tone(1.0, 0.3));
+        stream.extend(tone(2.0, 0.0));
+        stream.extend(tone(1.0, 0.3));
+        stream.extend(tone(2.0, 0.0));
+        let closed = s.push(&stream);
+        assert_eq!(closed.len(), 2);
+        for seg in &closed {
+            let at = seg.start_sample as usize;
+            assert_eq!(seg.samples[..], stream[at..at + seg.samples.len()]);
+        }
+        let second = closed[1].start_sample as f32 / RATE as f32;
+        assert!((3.4..4.0).contains(&second), "second segment at {second} s");
     }
 
     #[test]

@@ -56,10 +56,7 @@ fn anthropic_error_reports_the_apis_own_message() {
         r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
     );
     let err = anthropic::complete_at(&base, &request(Provider::Anthropic, "m")).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "Anthropic rejected the API key. Check it in Settings."
-    );
+    assert_eq!(err.to_string(), "Anthropic rejected the API key. Check it.");
     seen.join().unwrap();
 }
 
@@ -120,7 +117,7 @@ fn gemini_error_reports_the_apis_own_message() {
     let err = google::complete_at(&base, &request(Provider::Google, "g")).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "Gemini: API key not valid. Check the API key in Settings."
+        "Gemini: API key not valid. Check the API key."
     );
     seen.join().unwrap();
 }
@@ -247,10 +244,7 @@ fn openai_bad_key_says_so() {
     );
     let req = request(Provider::OpenAi, "m");
     let err = openai::complete_at(openai::service(Provider::OpenAi), &base, &req).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "OpenAI rejected the API key. Check it in Settings."
-    );
+    assert_eq!(err.to_string(), "OpenAI rejected the API key. Check it.");
     seen.join().unwrap();
 }
 
@@ -370,19 +364,13 @@ fn a_400_about_something_else_says_only_what_the_api_said() {
 }
 
 #[test]
-fn errors_fixed_in_settings_drop_in_settings_on_that_page() {
+fn errors_name_no_settings_page_unless_the_app_asks() {
     let (base, seen) = mock::serve_once(401, r#"{"error":{"message":"bad key"}}"#);
     let err = anthropic::list_models_at(&base, "k").unwrap_err();
-    let crate::Error::Llm(llm) = err else {
-        panic!("expected an LLM error, got {err:?}");
-    };
+    assert_eq!(err.to_string(), "Anthropic rejected the API key. Check it.");
     assert_eq!(
-        llm.to_string(),
+        err.pointing_to_settings(),
         "Anthropic rejected the API key. Check it in Settings."
-    );
-    assert_eq!(
-        llm.on_settings_page(),
-        "Anthropic rejected the API key. Check it."
     );
     seen.join().unwrap();
 }

@@ -128,7 +128,7 @@ pub fn delete() -> Result<(), Error> {
 pub type Progress<'a> = &'a dyn Fn(&str, u64, u64);
 
 /// Fetches whatever is missing. Silero is optional: if it fails, the
-/// caller falls back to the energy VAD.
+/// caller falls back to the energy VAD ([`segmenter::best_vad`](crate::segmenter::best_vad)).
 ///
 /// # Errors
 ///
@@ -146,19 +146,34 @@ pub fn ensure(progress: Progress<'_>) -> Result<(), Error> {
             download(&url, &dest, *sha256, &label, progress)?;
         }
     }
-    let silero = silero_path();
-    if !silero.is_file()
-        && let Err(e) = download(
-            SILERO_URL,
-            &silero,
-            Some(SILERO_SHA256),
-            "the voice detector",
-            progress,
-        )
-    {
+    if let Err(e) = ensure_vad(progress) {
         log::warn!("Silero VAD download failed ({e:?}); using the energy detector");
     }
     Ok(())
+}
+
+/// Fetches the voice detector (Silero, 1.8 MB) alone, if it is missing.
+/// [`ensure`] does this too, but carries on without it.
+///
+/// # Errors
+///
+/// When the file can't be downloaded, doesn't match its checksum, or
+/// can't be written.
+pub fn ensure_vad(progress: Progress<'_>) -> Result<(), Error> {
+    let silero = silero_path();
+    if silero.is_file() {
+        return Ok(());
+    }
+    if let Some(dir) = silero.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    download(
+        SILERO_URL,
+        &silero,
+        Some(SILERO_SHA256),
+        "the voice detector",
+        progress,
+    )
 }
 
 /// Downloads `url` to `dest` by way of `<dest>.part`, carrying on from
