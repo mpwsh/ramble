@@ -3,10 +3,11 @@
 //! recording by itself.
 //!
 //! A [`Segment`] is one stretch of speech between pauses (VAD
-//! hangover, ~0.75 s), cut at the segmenter's maximum length
+//! hangover, ~0.75 s), cut near the segmenter's maximum length
 //! ([`DEFAULT_MAX_SEGMENT_SECS`] unless set) if the speaker never
-//! pauses. Each segment is transcribed as soon as it closes, which is
-//! what makes the transcript appear while you talk.
+//! pauses: at the quietest moment of its last two seconds, most likely
+//! between two words. Each segment is transcribed as soon as it closes,
+//! which is what makes the transcript appear while you talk.
 
 use std::mem;
 
@@ -23,6 +24,9 @@ const FRAMES_PER_SEC: f32 = RATE as f32 / FRAME as f32;
 /// A segment longer than this is cut even mid-speech, unless
 /// [`Segmenter::max_segment_secs`] says otherwise.
 pub const DEFAULT_MAX_SEGMENT_SECS: f32 = 30.0;
+/// How far back from the maximum length a cut looks for the gap between
+/// two words: 66 frames, 2 s. Never more than half the maximum.
+const CUT_SEARCH_FRAMES: usize = 66;
 /// Shorter "speech" is a click or a cough: dropped.
 const MIN_SEGMENT_SECS: f32 = 0.3;
 
@@ -216,8 +220,9 @@ impl Segmenter {
         }
     }
 
-    /// Cuts segments at `secs` instead, even mid-speech. Values under
-    /// 1 s are taken as 1 s.
+    /// Cuts segments at `secs` instead (at the quietest moment of the
+    /// last two seconds before it), even mid-speech. Values under 1 s
+    /// are taken as 1 s.
     #[must_use]
     pub fn max_segment_secs(mut self, secs: f32) -> Self {
         self.max_samples = secs_to_samples(secs.max(1.0));
@@ -278,11 +283,14 @@ impl Segmenter {
             }
             self.current.extend_from_slice(frame);
             if self.current.len() >= self.max_samples {
-                // Still talking: cut here and carry on in a new segment,
-                // which starts with the next frame.
+                // Still talking: cut between two words, and carry on in a
+                // new segment that starts with what came after the cut.
+                let cut = self.quietest_cut();
+                let rest = self.current.split_off(cut);
                 let seg = self.take(0);
+                self.current = rest;
+                self.current_start += cut as u64;
                 self.prefill_len = 0;
-                self.current_start = self.position + frame.len() as u64;
                 self.after_cut = true;
                 return seg;
             }
@@ -297,6 +305,44 @@ impl Segmenter {
             }
             None
         }
+    }
+
+    /// Where to cut the open segment once it reaches the maximum length:
+    /// the frame boundary in its last stretch with the least energy on
+    /// either side, most likely the gap between two words. A word split
+    /// across two segments is decoded in two halves, each without the
+    /// other, and comes out wrong in both. A boundary must be clearly
+    /// quieter than the stretch (under half its mean energy) to be a
+    /// gap; without one, the cut stays at the maximum, as before.
+    fn quietest_cut(&self) -> usize {
+        let frames = self.current.len() / FRAME;
+        let window = CUT_SEARCH_FRAMES.min(self.max_samples / FRAME / 2);
+        // Never inside the prefill: the piece before the cut keeps voice.
+        let first = frames
+            .saturating_sub(window)
+            .max(self.prefill_len / FRAME + 1);
+        let energy = |i: usize| -> f32 {
+            self.current[i * FRAME..(i + 1) * FRAME]
+                .iter()
+                .map(|s| s * s)
+                .sum()
+        };
+        if first >= frames {
+            return self.current.len();
+        }
+        let mean = (first..frames).map(energy).sum::<f32>() / (frames - first) as f32;
+        // Strictly under: a stretch with no energy at all has no gap.
+        let gap = mean * 0.5;
+        let mut best: Option<(usize, f32)> = None;
+        for boundary in first..frames {
+            // The frames on either side of it.
+            let quiet = (energy(boundary - 1) + energy(boundary)) / 2.0;
+            // Of equally quiet boundaries, the latest: longer pieces.
+            if quiet < gap && best.is_none_or(|(_, least)| quiet <= least) {
+                best = Some((boundary, quiet));
+            }
+        }
+        best.map_or(self.current.len(), |(boundary, _)| boundary * FRAME)
     }
 
     /// The open segment, unless what it holds of actual voice (less the
@@ -435,6 +481,52 @@ mod tests {
                 "a cut piece starts where the last ended"
             );
         }
+    }
+
+    #[test]
+    fn a_long_sentence_is_cut_in_the_gap_between_two_words() {
+        let mut s = segmenter();
+        let mut stream = tone(1.0, 0.0);
+        stream.extend(tone(DEFAULT_MAX_SEGMENT_SECS - 1.5, 0.3));
+        // A breath between two words, a second before the maximum: too
+        // short to close the segment, long enough to cut in.
+        let gap = stream.len() as u64..(stream.len() + secs_to_samples(0.2)) as u64;
+        stream.extend(tone(0.2, 0.0));
+        stream.extend(tone(5.0, 0.3));
+        let closed = s.push(&stream);
+        let first = closed.first().expect("the long sentence is cut");
+        let cut = first.start_sample + first.samples.len() as u64;
+        assert!(
+            gap.contains(&cut),
+            "cut at sample {cut}, the gap is {gap:?}"
+        );
+    }
+
+    #[test]
+    fn a_stretch_with_no_energy_is_cut_at_the_maximum() {
+        let mut s = segmenter();
+        s.current = vec![0.0; secs_to_samples(DEFAULT_MAX_SEGMENT_SECS)];
+        assert_eq!(s.quietest_cut(), s.current.len());
+    }
+
+    #[test]
+    fn what_follows_a_cut_starts_the_next_segment() {
+        let mut s = segmenter();
+        let mut stream = tone(1.0, 0.0);
+        stream.extend(tone(DEFAULT_MAX_SEGMENT_SECS - 1.5, 0.3));
+        stream.extend(tone(0.2, 0.0));
+        stream.extend(tone(5.0, 0.3));
+        stream.extend(tone(2.0, 0.0));
+        let closed = s.push(&stream);
+        assert_eq!(closed.len(), 2, "the cut piece, then the rest");
+        let first_end = closed[0].start_sample + closed[0].samples.len() as u64;
+        assert_eq!(closed[1].start_sample, first_end);
+        let at = closed[1].start_sample as usize;
+        assert_eq!(
+            closed[1].samples[..],
+            stream[at..at + closed[1].samples.len()],
+            "the next segment holds the stream's own audio from the cut"
+        );
     }
 
     #[test]

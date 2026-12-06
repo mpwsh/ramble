@@ -2,7 +2,9 @@
 //!
 //! - Parakeet TDT 0.6B v3, int8 ONNX export by istupakov (onnx-asr),
 //!   ~670 MB, CC-BY-4.0 (NVIDIA). 25 European languages, with
-//!   punctuation and casing.
+//!   punctuation and casing; it detects the language itself.
+//! - Canary 1B v2, int8 ONNX export by istupakov, ~1 GB, CC-BY-4.0
+//!   (NVIDIA). The same 25 languages; it is told which one is spoken.
 //! - Silero VAD v4 (MIT), 1.8 MB.
 //!
 //! Each file downloads to `<name>.part` and is renamed when complete,
@@ -18,31 +20,82 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use crate::Error;
+use crate::speech::SpeechModel;
 
-const PARAKEET_DIR: &str = "parakeet-tdt-0.6b-v3-int8";
-/// The model repository at the commit that added these files
+/// One file of a model: its name, the folder URL it comes from, and
+/// the SHA-256 Hugging Face lists for it. Files kept in git rather than
+/// LFS (`vocab.txt`) have none listed: the fixed revision pins them.
+struct ModelFile {
+    name: &'static str,
+    base: &'static str,
+    sha256: Option<&'static str>,
+}
+
+/// Parakeet's repository at the commit that added these files
 /// (`b9f397c`, "Upload folder using huggingface_hub"), not `main`,
 /// which can move.
 const PARAKEET_BASE: &str = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/b9f397cabffdcdbe8672b9e5af22220c9f66412b";
+/// Canary's repository at `5ebc152` ("Update README.md").
+const CANARY_BASE: &str = "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/5ebc1520cef7b6b318b3526ad17adbfe00bc1bfc";
+
+/// The audio front end: 128 mel features, as both models take them.
+/// Canary's repository leaves it out (onnx-asr ships its own), and
+/// `transcribe_rs` loads it from the model's folder, so Canary takes
+/// Parakeet's copy.
+const NEMO128: ModelFile = ModelFile {
+    name: "nemo128.onnx",
+    base: PARAKEET_BASE,
+    sha256: Some("a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"),
+};
+
 /// The files `transcribe_rs::onnx::parakeet::ParakeetModel` loads with
-/// `Quantization::Int8`, and the SHA-256 Hugging Face lists for each.
-/// `vocab.txt` is kept in git, not LFS, and has none listed: the fixed
-/// revision is what pins it.
-const PARAKEET_FILES: [(&str, Option<&str>); 4] = [
-    (
-        "encoder-model.int8.onnx",
-        Some("6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09"),
-    ),
-    (
-        "decoder_joint-model.int8.onnx",
-        Some("eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70"),
-    ),
-    (
-        "nemo128.onnx",
-        Some("a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"),
-    ),
-    ("vocab.txt", None),
+/// `Quantization::Int8`.
+const PARAKEET_FILES: [ModelFile; 4] = [
+    ModelFile {
+        name: "encoder-model.int8.onnx",
+        base: PARAKEET_BASE,
+        sha256: Some("6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09"),
+    },
+    ModelFile {
+        name: "decoder_joint-model.int8.onnx",
+        base: PARAKEET_BASE,
+        sha256: Some("eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70"),
+    },
+    NEMO128,
+    ModelFile {
+        name: "vocab.txt",
+        base: PARAKEET_BASE,
+        sha256: None,
+    },
 ];
+
+/// The files `transcribe_rs::onnx::canary::CanaryModel` loads with
+/// `Quantization::Int8`.
+const CANARY_FILES: [ModelFile; 4] = [
+    ModelFile {
+        name: "encoder-model.int8.onnx",
+        base: CANARY_BASE,
+        sha256: Some("6d96e9945898e5ace48f4efecd459ca1df81859730be27b8af6b197639403ee1"),
+    },
+    ModelFile {
+        name: "decoder-model.int8.onnx",
+        base: CANARY_BASE,
+        sha256: Some("52d83aa7aad41fbbe4f9dfcd341d784735a6eb4c6eb0d3290fc27a0d8ac39abf"),
+    },
+    NEMO128,
+    ModelFile {
+        name: "vocab.txt",
+        base: CANARY_BASE,
+        sha256: None,
+    },
+];
+
+fn files(model: SpeechModel) -> &'static [ModelFile] {
+    match model {
+        SpeechModel::Parakeet => &PARAKEET_FILES,
+        SpeechModel::Canary => &CANARY_FILES,
+    }
+}
 
 const SILERO_FILE: &str = "silero_vad_v4.onnx";
 const SILERO_URL: &str = "https://github.com/snakers4/silero-vad/raw/v4.0/files/silero_vad.onnx";
@@ -68,9 +121,12 @@ pub fn models_dir() -> PathBuf {
         .join("models")
 }
 
-/// Parakeet's folder inside [`models_dir`].
-pub fn parakeet_dir() -> PathBuf {
-    models_dir().join(PARAKEET_DIR)
+/// `model`'s folder inside [`models_dir`].
+pub fn dir(model: SpeechModel) -> PathBuf {
+    models_dir().join(match model {
+        SpeechModel::Parakeet => "parakeet-tdt-0.6b-v3-int8",
+        SpeechModel::Canary => "canary-1b-v2-int8",
+    })
 }
 
 /// The Silero VAD model file inside [`models_dir`].
@@ -78,17 +134,14 @@ pub fn silero_path() -> PathBuf {
     models_dir().join(SILERO_FILE)
 }
 
-/// Whether every Parakeet file is on disk.
-pub fn parakeet_ready() -> bool {
-    let dir = parakeet_dir();
-    PARAKEET_FILES.iter().all(|(f, _)| dir.join(f).is_file())
+/// Whether every one of `model`'s files is on disk.
+pub fn ready(model: SpeechModel) -> bool {
+    let dir = dir(model);
+    files(model).iter().all(|f| dir.join(f.name).is_file())
 }
 
-/// The speech model's name, as the settings show it.
-pub const SPEECH_MODEL_NAME: &str = "Parakeet TDT 0.6B v3";
-
-/// Bytes the downloaded models take, partial downloads included.
-pub fn disk_usage() -> u64 {
+/// Bytes `model`'s folder takes, partial downloads included.
+pub fn disk_usage(model: SpeechModel) -> u64 {
     fn walk(dir: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return 0;
@@ -102,48 +155,56 @@ pub fn disk_usage() -> u64 {
             })
             .sum()
     }
-    walk(&models_dir())
+    walk(&dir(model))
 }
 
-/// Removes the downloaded models; the next recording (or a download)
-/// fetches them again. The caller makes sure nothing has them open.
+/// Removes `model`'s files; the next recording with it (or a download)
+/// fetches them again. The voice detector goes too once no speech model
+/// is left. The caller makes sure nothing has them open.
 ///
 /// # Errors
 ///
 /// When a file cannot be removed.
-pub fn delete() -> Result<(), Error> {
-    let dir = parakeet_dir();
+pub fn delete(model: SpeechModel) -> Result<(), Error> {
+    let dir = dir(model);
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;
     }
     let silero = silero_path();
-    if silero.exists() {
+    if silero.exists() && !SpeechModel::ALL.into_iter().any(on_disk) {
         std::fs::remove_file(&silero)?;
     }
     Ok(())
+}
+
+/// Whether anything of `model` is on disk, a partial download included:
+/// whether there is something for [`delete`] to free.
+pub fn on_disk(model: SpeechModel) -> bool {
+    std::fs::read_dir(dir(model)).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 /// Progress of a download: the file's name, bytes so far, total (0
 /// when the server did not say).
 pub type Progress<'a> = &'a dyn Fn(&str, u64, u64);
 
-/// Fetches whatever is missing. Silero is optional: if it fails, the
-/// caller falls back to the energy VAD ([`segmenter::best_vad`](crate::segmenter::best_vad)).
+/// Fetches whatever of `model` is missing, and the voice detector.
+/// Silero is optional: if it fails, the caller falls back to the energy
+/// VAD ([`segmenter::best_vad`](crate::segmenter::best_vad)).
 ///
 /// # Errors
 ///
 /// When a speech model file can't be downloaded, doesn't match its
 /// checksum, or can't be written.
-pub fn ensure(progress: Progress<'_>) -> Result<(), Error> {
-    let dir = parakeet_dir();
+pub fn ensure(model: SpeechModel, progress: Progress<'_>) -> Result<(), Error> {
+    let dir = dir(model);
     std::fs::create_dir_all(&dir)?;
-    let parts = PARAKEET_FILES.len();
-    for (i, (file, sha256)) in PARAKEET_FILES.iter().enumerate() {
-        let dest = dir.join(file);
+    let all = files(model);
+    for (i, file) in all.iter().enumerate() {
+        let dest = dir.join(file.name);
         if !dest.is_file() {
-            let label = format!("the speech model, part {} of {parts}", i + 1);
-            let url = format!("{PARAKEET_BASE}/{file}");
-            download(&url, &dest, *sha256, &label, progress)?;
+            let label = format!("the speech model, part {} of {}", i + 1, all.len());
+            let url = format!("{}/{}", file.base, file.name);
+            download(&url, &dest, file.sha256, &label, progress)?;
         }
     }
     if let Err(e) = ensure_vad(progress) {
@@ -339,6 +400,25 @@ mod tests {
 
     fn sha(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn each_model_lists_the_files_transcribe_rs_loads() {
+        let names = |m| files(m).iter().map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(SpeechModel::Canary),
+            [
+                "encoder-model.int8.onnx",
+                "decoder-model.int8.onnx",
+                "nemo128.onnx",
+                "vocab.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_models_keep_to_folders_of_their_own() {
+        assert_ne!(dir(SpeechModel::Parakeet), dir(SpeechModel::Canary));
     }
 
     #[test]

@@ -11,28 +11,55 @@ use std::str::FromStr;
 
 use global_hotkey::hotkey::HotKey;
 use ramble_core::config::MIN_SILENCE_STOP_SECS;
-use ramble_core::{HotkeyMode, Provider, Theme, capture, llm, models};
+use ramble_core::{HotkeyMode, Provider, SpeechModel, Theme, capture, llm, models};
+use slint::{ModelRc, VecModel};
 
-use crate::{App, short_label, shortcut, strings, with_app};
+use crate::{App, SpeechModelOnDisk, short_label, shortcut, strings, with_app};
 
 impl App {
     // ── Settings page ──
 
-    /// The speech model section: is it on disk, and how big.
+    /// The speech model section: the model picked above the transcript
+    /// (is it on disk, and how big), then every model on disk, each with
+    /// its bin.
     pub(crate) fn show_speech_model(&self) {
-        let ready = models::parakeet_ready();
-        self.ui
-            .set_speech_model_name(models::SPEECH_MODEL_NAME.into());
+        let model = self.cfg.speech_model;
+        let ready = models::ready(model);
+        self.ui.set_speech_model_name(model.name().into());
         self.ui.set_speech_model_ready(ready);
+        let on_disk: Vec<SpeechModelOnDisk> = SpeechModel::ALL
+            .iter()
+            .enumerate()
+            .filter(|&(_, &m)| models::on_disk(m))
+            .map(|(i, &m)| {
+                let mb = models::disk_usage(m) / 1_000_000;
+                SpeechModelOnDisk {
+                    model: i32::try_from(i).expect("two models"),
+                    name: m.name().into(),
+                    size: if models::ready(m) {
+                        format!("{mb} MB")
+                    } else {
+                        format!("Partly downloaded · {mb} MB")
+                    }
+                    .into(),
+                    // "1 GB" never breaks between the two.
+                    download_size: m.download_size().replace(' ', "\u{a0}").into(),
+                }
+            })
+            .collect();
+        self.ui
+            .set_speech_models_on_disk(ModelRc::new(VecModel::from(on_disk)));
         // Decimal megabytes, the unit of the "about 670 MB" below: the two
         // lines describe the same files and should not disagree by 30.
-        let mb = models::disk_usage() / 1_000_000;
+        let mb = models::disk_usage(model) / 1_000_000;
         self.ui.set_speech_model_status(
             if ready {
                 format!("Downloaded · {mb} MB")
             } else {
-                "Not downloaded. It downloads on your first recording, or now: about 670 MB"
-                    .to_owned()
+                format!(
+                    "Not downloaded. It downloads on your first recording, or now: about {}",
+                    model.download_size()
+                )
             }
             .into(),
         );
@@ -282,6 +309,8 @@ impl App {
         self.tidy_prompt_names();
         // The record page's choices are saved as they change; keep them.
         self.draft.translate_to.clone_from(&self.cfg.translate_to);
+        self.draft.speech_model = self.cfg.speech_model;
+        self.draft.spoken_language = self.cfg.spoken_language;
         let hotkey_changed =
             self.draft.hotkey != self.cfg.hotkey || self.draft.hotkey_mode != self.cfg.hotkey_mode;
         self.cfg = self.draft.clone();

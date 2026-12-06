@@ -1,6 +1,6 @@
 //! The engine: one controller thread that records, pauses, resumes and
-//! stops a session, and one transcription thread that keeps the
-//! Parakeet model loaded between sessions.
+//! stops a session, and one transcription thread that keeps the speech
+//! model loaded between sessions.
 //!
 //! The UI talks to it with [`Engine::start`], [`Engine::pause`],
 //! [`Engine::resume`], [`Engine::stop`] and [`Engine::summarize`];
@@ -15,7 +15,6 @@
 //! so the controller stays free: [`Engine::stop`] drops a request that
 //! is taking too long, and [`Engine::start`] records at once.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +27,7 @@ use crate::config::{Config, MIN_SILENCE_STOP_SECS};
 use crate::llm;
 use crate::models;
 use crate::segmenter::{Segmenter, To16k, best_vad, smoothed};
+use crate::speech::{Language, SpeechModel};
 use crate::{Error, Transcriber};
 
 /// Where the engine is; each change arrives as [`Event::State`].
@@ -115,18 +115,48 @@ pub enum Event {
 /// event over to its own loop.
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// What a recording runs with. [`StartOptions::from_config`] takes it
+/// from the settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartOptions {
+    /// The microphone by name; "" for the system default.
+    pub input_device: String,
+    /// It stops by itself after this long without speech (at least
+    /// [`MIN_SILENCE_STOP_SECS`]).
+    pub stop_after_secs: u32,
+    /// Which speech model transcribes it.
+    pub model: SpeechModel,
+    /// The language spoken, for a model that is told it; ignored by one
+    /// that detects it.
+    pub language: Language,
+}
+
+impl StartOptions {
+    /// The microphone, silence timeout and speech choice from `cfg`.
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            input_device: cfg.input_device.clone(),
+            stop_after_secs: cfg.silence_stop_secs,
+            model: cfg.speech_model,
+            language: cfg.spoken_language,
+        }
+    }
+
+    /// The language to tell the model: `None` for one that detects it.
+    fn language_hint(&self) -> Option<Language> {
+        self.model.takes_language().then_some(self.language)
+    }
+}
+
 enum Cmd {
-    Start {
-        input_device: String,
-        stop_after_secs: u32,
-    },
+    Start(StartOptions),
     Pause,
     Resume,
     Stop,
     Summarize(Box<Result<llm::Request, Error>>),
-    Preload,
-    DownloadModels,
-    DeleteModels,
+    Preload(SpeechModel),
+    DownloadModels(SpeechModel),
+    DeleteModels(SpeechModel),
 }
 
 /// The handle the UI keeps. Dropping it closes the command channel,
@@ -151,15 +181,11 @@ impl Engine {
         Self { tx }
     }
 
-    /// Starts a session on `input_device` ("" for the system default)
-    /// that stops by itself after `stop_after_secs` without speech (at
-    /// least [`MIN_SILENCE_STOP_SECS`]). A result still being written
-    /// is given up.
-    pub fn start(&self, input_device: String, stop_after_secs: u32) {
-        let _ = self.tx.send(Cmd::Start {
-            input_device,
-            stop_after_secs,
-        });
+    /// Starts a session with `options`: its microphone, silence timeout
+    /// and speech model, downloaded first if it is missing. A result
+    /// still being written is given up.
+    pub fn start(&self, options: StartOptions) {
+        let _ = self.tx.send(Cmd::Start(options));
     }
 
     /// Closes the mic but keeps the session: what was said so far is
@@ -190,67 +216,86 @@ impl Engine {
         let _ = self.tx.send(Cmd::Summarize(Box::new(request)));
     }
 
-    /// Loads the speech model in the background, if it is on disk, so
-    /// the first recording doesn't wait for it; [`Event::ModelReady`]
-    /// follows. Called at startup.
-    pub fn preload(&self) {
-        let _ = self.tx.send(Cmd::Preload);
+    /// Loads `model` in the background, if it is on disk, so the next
+    /// recording doesn't wait for it; [`Event::ModelReady`] follows. Any
+    /// other model loaded is let go. Called at startup, and when the
+    /// model is switched.
+    pub fn preload(&self, model: SpeechModel) {
+        let _ = self.tx.send(Cmd::Preload(model));
     }
 
-    /// Downloads whatever model files are missing, now rather than at
-    /// the first recording. Progress comes as [`Event::ModelProgress`],
+    /// Downloads whatever of `model` is missing, now rather than at the
+    /// first recording. Progress comes as [`Event::ModelProgress`],
     /// then [`Event::ModelsChanged`]. Only when idle.
-    pub fn download_models(&self) {
-        let _ = self.tx.send(Cmd::DownloadModels);
+    pub fn download_models(&self, model: SpeechModel) {
+        let _ = self.tx.send(Cmd::DownloadModels(model));
     }
 
-    /// Unloads the speech model and deletes its files; then
-    /// [`Event::ModelsChanged`]. Only when idle.
-    pub fn delete_models(&self) {
-        let _ = self.tx.send(Cmd::DeleteModels);
+    /// Deletes `model`'s files, unloading it first if it is the one
+    /// loaded; then [`Event::ModelsChanged`]. Only when idle.
+    pub fn delete_models(&self, model: SpeechModel) {
+        let _ = self.tx.send(Cmd::DeleteModels(model));
     }
 }
 
 // ── Transcription worker ───────────────────────────────────────────────
 
 enum Job {
-    /// Loads the model if it is not loaded yet, and starts counting the
-    /// new session's pieces from zero.
-    Begin(Sender<Result<(), String>>),
+    /// Loads the model if it is not loaded yet (letting another go), and
+    /// starts the new session: its language, and its pieces counted from
+    /// zero.
+    Begin {
+        model: SpeechModel,
+        language: Option<Language>,
+        reply: Sender<Result<(), String>>,
+    },
     Segment(Vec<f32>),
     /// Answers, once every segment sent before it is done, with how
     /// many pieces of text the session has produced.
     Flush(Sender<usize>),
-    /// Drops the loaded model, so its files can be deleted; answers once
-    /// it is gone.
-    Unload(Sender<()>),
-    /// Loads the model ahead of the first recording.
-    Preload,
+    /// Drops `model` if it is the one loaded, so its files can be
+    /// deleted; answers once it is gone.
+    Unload {
+        model: SpeechModel,
+        reply: Sender<()>,
+    },
+    /// Loads the model ahead of the next recording.
+    Preload(SpeechModel),
 }
 
-/// Loads Parakeet from the models folder.
-fn load_model() -> Result<Transcriber, Error> {
-    Transcriber::load(&models::parakeet_dir())
+/// Loads `model` from the models folder.
+fn load_model(model: SpeechModel) -> Result<Transcriber, Error> {
+    Transcriber::load(model, &models::dir(model))
 }
 
 /// Owns the model; transcribes segments in order.
 fn stt_worker(rx: &Receiver<Job>, sink: &Sink) {
-    let mut model: Option<Transcriber> = None;
+    let mut loaded: Option<Transcriber> = None;
+    let mut language: Option<Language> = None;
     let mut pieces = 0usize;
     for job in rx {
         match job {
-            Job::Begin(reply) => {
+            Job::Begin {
+                model,
+                language: spoken,
+                reply,
+            } => {
                 pieces = 0;
-                let result = if model.is_some() {
+                language = spoken;
+                // One model in memory at a time: the other goes first.
+                if loaded.as_ref().is_some_and(|m| m.model() != model) {
+                    loaded = None;
+                }
+                let result = if loaded.is_some() {
                     Ok(())
                 } else {
-                    match load_model() {
+                    match load_model(model) {
                         Ok(m) => {
-                            model = Some(m);
+                            loaded = Some(m);
                             Ok(())
                         }
                         Err(e) => {
-                            log::error!("loading Parakeet: {e}");
+                            log::error!("loading {model}: {e}");
                             Err(
                                 "Could not load the speech model. Delete it from the models \
                                  folder to download it again."
@@ -262,8 +307,8 @@ fn stt_worker(rx: &Receiver<Job>, sink: &Sink) {
                 let _ = reply.send(result);
             }
             Job::Segment(samples) => {
-                let Some(m) = model.as_mut() else { continue };
-                match m.transcribe(&samples) {
+                let Some(m) = loaded.as_mut() else { continue };
+                match m.transcribe(&samples, language) {
                     // The words' times are for callers that place them;
                     // the app keeps the text.
                     Ok(heard) => {
@@ -285,20 +330,25 @@ fn stt_worker(rx: &Receiver<Job>, sink: &Sink) {
             Job::Flush(reply) => {
                 let _ = reply.send(pieces);
             }
-            Job::Unload(reply) => {
-                model = None;
+            Job::Unload { model, reply } => {
+                // The other model, if loaded, stays loaded.
+                if loaded.as_ref().is_some_and(|m| m.model() == model) {
+                    loaded = None;
+                }
                 let _ = reply.send(());
             }
-            Job::Preload => {
-                if model.is_none() && models::parakeet_ready() {
-                    match load_model() {
-                        Ok(m) => {
-                            model = Some(m);
-                            sink(Event::ModelReady);
-                        }
-                        // A recording will try again and say what failed.
-                        Err(e) => log::warn!("preloading Parakeet: {e}"),
+            Job::Preload(model) => {
+                if loaded.as_ref().is_some_and(|m| m.model() == model) || !models::ready(model) {
+                    continue;
+                }
+                loaded = None;
+                match load_model(model) {
+                    Ok(m) => {
+                        loaded = Some(m);
+                        sink(Event::ModelReady);
                     }
+                    // A recording will try again and say what failed.
+                    Err(e) => log::warn!("preloading {model}: {e}"),
                 }
             }
         }
@@ -344,7 +394,7 @@ struct Controller {
     /// The voice detector between recordings, so Silero is loaded once
     /// rather than on every start and resume. Dropped when the models
     /// change.
-    vad: RefCell<Option<Box<dyn Vad>>>,
+    vad: Option<Box<dyn Vad>>,
 }
 
 impl Controller {
@@ -358,7 +408,7 @@ impl Controller {
         Self {
             sink,
             stt,
-            vad: RefCell::new(None),
+            vad: None,
         }
     }
 
@@ -366,7 +416,7 @@ impl Controller {
         (self.sink)(e);
     }
 
-    fn run(self, rx: &Receiver<Cmd>) {
+    fn run(mut self, rx: &Receiver<Cmd>) {
         let mut session: Option<Session> = None;
         let mut summary: Option<Pending> = None;
         let mut next_id = 0u64;
@@ -378,12 +428,12 @@ impl Controller {
                 .map_or_else(never, |l| l.capture.rx.clone());
             select! {
                 recv(rx) -> cmd => match cmd {
-                    Ok(Cmd::Start { input_device, stop_after_secs }) => {
+                    Ok(Cmd::Start(options)) => {
                         if session.is_none() {
                             if summary.take().is_some() {
                                 log::info!("a new recording started: the result is dropped");
                             }
-                            session = self.begin(input_device, stop_after_secs);
+                            session = self.begin(options);
                         }
                     }
                     Ok(Cmd::Pause) => {
@@ -418,17 +468,17 @@ impl Controller {
                             summary = self.summarize(*request, next_id, &done_tx);
                         }
                     }
-                    Ok(Cmd::Preload) => {
-                        let _ = self.stt.send(Job::Preload);
+                    Ok(Cmd::Preload(model)) => {
+                        let _ = self.stt.send(Job::Preload(model));
                     }
-                    Ok(Cmd::DownloadModels) => {
+                    Ok(Cmd::DownloadModels(model)) => {
                         if session.is_none() && summary.is_none() {
-                            self.download_models();
+                            self.download_models(model);
                         }
                     }
-                    Ok(Cmd::DeleteModels) => {
+                    Ok(Cmd::DeleteModels(model)) => {
                         if session.is_none() && summary.is_none() {
-                            self.delete_models();
+                            self.delete_models(model);
                         }
                     }
                     Err(_) => return,
@@ -479,16 +529,16 @@ impl Controller {
     }
 
     /// Models, then the mic. On failure: an error event, back to idle.
-    fn begin(&self, input_device: String, stop_after_secs: u32) -> Option<Session> {
+    fn begin(&mut self, options: StartOptions) -> Option<Session> {
         self.emit(Event::State(State::Preparing));
-        match self.prepare(&input_device) {
+        match self.prepare(&options) {
             Ok(live) => {
                 self.emit(Event::Mic(live.capture.device_name.clone()));
                 self.emit(Event::Status("Listening".into()));
                 self.emit(Event::State(State::Listening));
                 Some(Session {
-                    stop_after_secs: stop_after_secs.max(MIN_SILENCE_STOP_SECS),
-                    input_device,
+                    stop_after_secs: options.stop_after_secs.max(MIN_SILENCE_STOP_SECS),
+                    input_device: options.input_device,
                     live: Some(live),
                 })
             }
@@ -504,9 +554,9 @@ impl Controller {
 
     /// Fetches missing model files, reporting progress both as the
     /// status line and as [`Event::ModelProgress`] for the settings.
-    fn fetch_models(&self) -> Result<(), Error> {
+    fn fetch_models(&mut self, model: SpeechModel) -> Result<(), Error> {
         let sink = self.sink.clone();
-        let result = models::ensure(&|file, done, total| {
+        let result = models::ensure(model, &|file, done, total| {
             // Decimal megabytes, as the "about 670 MB" the app quotes.
             let mb = |b: u64| b as f64 / 1_000_000.0;
             let msg = if total > 0 {
@@ -518,17 +568,17 @@ impl Controller {
             sink(Event::ModelProgress(msg));
         });
         // Silero may be there now: the next recording looks again.
-        self.vad.borrow_mut().take();
+        self.vad.take();
         self.emit(Event::ModelsChanged);
         result
     }
 
-    fn download_models(&self) {
+    fn download_models(&mut self, model: SpeechModel) {
         self.emit(Event::State(State::Preparing));
-        match self.fetch_models() {
+        match self.fetch_models(model) {
             Ok(()) => {
                 self.emit(Event::Status("Speech model downloaded".into()));
-                let _ = self.stt.send(Job::Preload);
+                let _ = self.stt.send(Job::Preload(model));
             }
             Err(e) => {
                 log::warn!("model download: {e:?}");
@@ -539,42 +589,49 @@ impl Controller {
         self.emit(Event::State(State::Idle));
     }
 
-    fn delete_models(&self) {
+    fn delete_models(&mut self, model: SpeechModel) {
         let (tx, done) = bounded(1);
-        let _ = self.stt.send(Job::Unload(tx));
+        let _ = self.stt.send(Job::Unload { model, reply: tx });
         let _ = done.recv();
-        self.vad.borrow_mut().take();
-        match models::delete() {
-            Ok(()) => self.emit(Event::Status("Speech model deleted".into())),
+        // Silero goes with the last speech model, and Windows won't
+        // delete a file that is open.
+        self.vad.take();
+        match models::delete(model) {
+            Ok(()) => self.emit(Event::Status(format!("{} deleted", model.name()))),
             Err(e) => {
-                log::warn!("deleting models: {e:?}");
-                self.emit(Event::ModelError(
-                    "Could not delete the speech model. Delete it from the models folder.".into(),
-                ));
+                log::warn!("deleting {model}: {e:?}");
+                self.emit(Event::ModelError(format!(
+                    "Could not delete {}. Delete it from the models folder.",
+                    model.name()
+                )));
             }
         }
         self.emit(Event::ModelsChanged);
     }
 
-    fn prepare(&self, input_device: &str) -> Result<Live, Error> {
-        if !models::parakeet_ready() {
-            self.fetch_models()?;
+    fn prepare(&mut self, options: &StartOptions) -> Result<Live, Error> {
+        if !models::ready(options.model) {
+            self.fetch_models(options.model)?;
         }
         self.emit(Event::Status("Loading the speech model…".into()));
         let (tx, rx) = bounded(1);
-        let _ = self.stt.send(Job::Begin(tx));
+        let _ = self.stt.send(Job::Begin {
+            model: options.model,
+            language: options.language_hint(),
+            reply: tx,
+        });
         rx.recv()
             .map_err(|_| Error::Stt("Transcription stopped working. Restart the app.".into()))?
             .map_err(Error::Stt)?;
-        self.open_mic(input_device)
+        self.open_mic(&options.input_device)
     }
 
     /// Opens `input_device` with a fresh resampler and segmenter, and
     /// the voice detector kept from the last recording, reset.
-    fn open_mic(&self, input_device: &str) -> Result<Live, Error> {
+    fn open_mic(&mut self, input_device: &str) -> Result<Live, Error> {
         let capture = capture::start(input_device)?;
         let resampler = To16k::new(capture.sample_rate)?;
-        let vad = match self.vad.borrow_mut().take() {
+        let vad = match self.vad.take() {
             Some(mut vad) => {
                 vad.reset();
                 vad
@@ -613,7 +670,7 @@ impl Controller {
 
     /// Closes the mic, sends what was still open to transcription, and
     /// waits for it, so the transcript is complete before anyone edits it.
-    fn close_mic(&self, live: Live) {
+    fn close_mic(&mut self, live: Live) {
         let Live {
             capture,
             mut resampler,
@@ -637,7 +694,7 @@ impl Controller {
         if let Some(seg) = segmenter.finish() {
             let _ = self.stt.send(Job::Segment(seg.samples));
         }
-        *self.vad.borrow_mut() = Some(segmenter.into_vad());
+        self.vad = Some(segmenter.into_vad());
     }
 
     /// How many pieces the session has produced, once every segment
@@ -648,7 +705,7 @@ impl Controller {
         done.recv().unwrap_or(0)
     }
 
-    fn pause(&self, s: &mut Session) {
+    fn pause(&mut self, s: &mut Session) {
         let Some(live) = s.live.take() else { return };
         self.emit(Event::State(State::Finishing));
         self.emit(Event::Level(0.0));
@@ -660,7 +717,7 @@ impl Controller {
     }
 
     /// Opens the mic again; false when it would not open.
-    fn resume(&self, s: &mut Session) -> bool {
+    fn resume(&mut self, s: &mut Session) -> bool {
         match self.open_mic(&s.input_device) {
             Ok(live) => {
                 self.emit(Event::Mic(live.capture.device_name.clone()));
@@ -677,7 +734,7 @@ impl Controller {
         }
     }
 
-    fn finish(&self, s: Session, reason: StopReason) {
+    fn finish(&mut self, s: Session, reason: StopReason) {
         if let Some(live) = s.live {
             self.emit(Event::State(State::Finishing));
             self.emit(Event::Level(0.0));
@@ -767,5 +824,31 @@ impl Controller {
             Err(e) => self.emit(Event::Error(e.pointing_to_settings())),
         }
         self.emit(Event::State(State::Idle));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(model: SpeechModel) -> StartOptions {
+        StartOptions::from_config(&Config {
+            speech_model: model,
+            spoken_language: Language::Es,
+            ..Config::default()
+        })
+    }
+
+    #[test]
+    fn canary_is_told_the_spoken_language() {
+        assert_eq!(
+            options(SpeechModel::Canary).language_hint(),
+            Some(Language::Es)
+        );
+    }
+
+    #[test]
+    fn parakeet_is_left_to_detect_the_language() {
+        assert_eq!(options(SpeechModel::Parakeet).language_hint(), None);
     }
 }

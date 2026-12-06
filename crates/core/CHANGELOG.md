@@ -7,6 +7,55 @@ release is tagged `core-v<version>`; pin that tag:
 ramble-core = { git = "https://github.com/mpwsh/ramble", tag = "core-v0.3.1", default-features = false, features = ["stt", "llm"] }
 ```
 
+## Unreleased
+
+Breaking: `Transcriber`, `models` and `Engine` take the speech model.
+
+### Added
+
+- **Canary 1B v2**, a second speech model: the same 25 languages as
+  Parakeet, told which one is spoken rather than detecting it. About
+  1 GB, from istupakov's ONNX export at a pinned revision; its audio
+  front end (`nemo128.onnx`) is Parakeet's, pinned the same way.
+- `speech`: `SpeechModel` (`Parakeet`, `Canary`) and `Language` (the 25
+  languages, saved as their ISO 639-1 code), both re-exported at the
+  crate root.
+- `Config::speech_model` and `Config::spoken_language`. Settings files
+  without them load as Parakeet, as before.
+- `StartOptions`, with `StartOptions::from_config`.
+- `models::on_disk(model)`: whether any of its files are on disk, a
+  partial download included.
+
+### Changed
+
+- `Transcriber::load(model, dir)` and `Transcriber::transcribe(samples,
+  language)`. `language` is `None` for Parakeet and `Some` for Canary;
+  the other way round is an `Error::Stt`, so a language is never
+  dropped, nor one made up, without a word. `Transcriber::model()`
+  says which is loaded. Canary gives no word times: `Transcript::words`
+  is empty from it.
+- `models::ensure`, `models::delete` and `models::disk_usage` take the
+  model; `models::dir(model)` and `models::ready(model)` replace
+  `parakeet_dir()` and `parakeet_ready()`. `SPEECH_MODEL_NAME` is gone:
+  use `SpeechModel::name()`. `delete` removes the voice detector only
+  once no speech model is left.
+- `llm::system_prompt` takes the language the speech model was told
+  (`None` when it detected it), and says so to the LLM: words said in
+  another language may come out spelled as if in that one. The fixed
+  part no longer says speech "may mix Spanish and English".
+- `Segmenter` cuts speech that runs past the maximum length at the
+  quietest moment of its last two seconds (a boundary under half the
+  stretch's mean energy), most likely between two words, instead of
+  wherever the maximum falls. The rest starts the next segment, so no
+  audio is lost or repeated. With no such moment, the cut stays at the
+  maximum, as before.
+- `Engine::delete_models(model)` unloads that model only if it is the
+  one loaded; the other stays in memory.
+- `Engine::start(StartOptions)` replaces `start(input_device,
+  stop_after_secs)`. `Engine::preload`, `download_models` and
+  `delete_models` take the model; the transcription thread keeps one
+  model in memory, and lets the other go when the choice changes.
+
 ## 0.3.1
 
 Ships with Ramble 0.3.0. No API change.

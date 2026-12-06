@@ -728,6 +728,42 @@ export component Field inherits Rectangle {
 // inside it: the title on the left, copy on the right, and room between
 // them for what the page places there (`@children`). The text scrolls
 // under the header, not under the button.
+/// Turns while something is being worked on: a faint ring, and an arc
+/// going round it once a second. Shown only for as long as the work
+/// lasts, so the window redraws only then.
+export component Spinner inherits Rectangle {
+    in property <brush> arc-color: Theme.text-quiet;
+    /// For screen readers: "Writing the result".
+    in property <string> label;
+    width: 14px;
+    height: 14px;
+    accessible-role: progress-indicator;
+    accessible-label: root.label;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 14;
+        viewbox-height: 14;
+        commands: "M 7 1.75 A 5.25 5.25 0 1 1 6.99 1.75";
+        stroke: Theme.edge;
+        stroke-width: 1.5px;
+        fill: transparent;
+    }
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 14;
+        viewbox-height: 14;
+        commands: "M 7 1.75 A 5.25 5.25 0 0 1 12.25 7";
+        stroke: root.arc-color;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        fill: transparent;
+        transform-rotation: Math.mod(animation-tick() / 1ms, 1000) * 0.36deg;
+    }
+}
+
 export component NoteBox inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> placeholder-text;
@@ -896,10 +932,12 @@ export component PickerButton inherits Pressable {
     height: root.caption != "" ? 44px : root.quiet ? 28px : Space.control;
     min-width: 72px;
     border-radius: Space.radius;
-    background: root.pressed ? (root.quiet ? Theme.pressed : Theme.control-pressed)
+    // Off, it looks like the off buttons: flat, its words faded.
+    background: !root.enabled ? (root.quiet ? transparent : Theme.off-fill)
+        : root.pressed ? (root.quiet ? Theme.pressed : Theme.control-pressed)
         : root.hovered ? (root.quiet ? Theme.hover : Theme.control-hover)
         : root.quiet ? transparent : Theme.control;
-    border-width: root.quiet ? 0px : 1px;
+    border-width: root.quiet || !root.enabled ? 0px : 1px;
     border-color: Theme.edge;
     animate background { duration: 120ms; easing: ease-out; }
     accessible-role: combobox;
@@ -947,7 +985,7 @@ export component PickerButton inherits Pressable {
                 // shows every name whole.
                 min-width: 0px;
                 text: root.value;
-                color: Theme.text;
+                color: root.enabled ? Theme.text : Theme.off-text;
                 font-size: root.quiet ? Type.small : Type.body;
                 font-weight: root.quiet ? 600 : 500;
                 overflow: elide;
@@ -961,7 +999,7 @@ export component PickerButton inherits Pressable {
                 height: 16px;
                 icon: IconSet.ChevronDown;
                 size: 16px;
-                stroke: Theme.text-quiet;
+                stroke: root.enabled ? Theme.text-quiet : Theme.off-text;
             }
         }
     }

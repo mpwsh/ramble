@@ -1,10 +1,13 @@
 //! Runs a WAV file through the same path as the microphone: resampling,
-//! voice detection, segmenting, Parakeet. Prints each segment with where
-//! it starts in the file and how long it took, then the whole
-//! transcript. `--words` adds each word's time. Needs only the `stt`
-//! feature, so it also shows the headless use.
+//! voice detection, segmenting, the speech model. Prints each segment
+//! with where it starts in the file and how long it took, then the
+//! whole transcript. `--words` adds each word's time (Parakeet only).
+//! `--model canary --lang es` runs Canary, told the speaker uses
+//! Spanish. Needs only the `stt` feature, so it also shows the headless
+//! use.
 //!
 //!     cargo run --release -p ramble-core --example transcribe_wav -- talk.wav
+//!     cargo run --release -p ramble-core --example transcribe_wav -- talk.wav --model canary --lang es
 //!
 //! Uses the models from the app's folder (or `RAMBLE_MODELS_DIR`),
 //! downloading them first if they are missing.
@@ -12,7 +15,7 @@
 use std::time::Instant;
 
 use ramble_core::segmenter::{RATE, Segmenter, To16k, best_vad, smoothed};
-use ramble_core::{Transcriber, models};
+use ramble_core::{Language, SpeechModel, Transcriber, models};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(
@@ -20,11 +23,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    const USAGE: &str =
+        "usage: transcribe_wav <file.wav> [--words] [--model parakeet|canary] [--lang <code>]";
     let words = args.iter().any(|a| a == "--words");
+    let value = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+    };
+    let model = match value("--model").map(String::as_str) {
+        None | Some("parakeet") => SpeechModel::Parakeet,
+        Some("canary") => SpeechModel::Canary,
+        Some(other) => return Err(format!("unknown model {other:?}; {USAGE}").into()),
+    };
+    let language: Option<Language> = value("--lang").map(|l| l.parse()).transpose()?;
+    if model.takes_language() && language.is_none() {
+        return Err(format!("{model} needs --lang; {USAGE}").into());
+    }
+    let mut skip_next = false;
     let path = args
         .iter()
-        .find(|a| !a.starts_with("--"))
-        .ok_or("usage: transcribe_wav <file.wav> [--words]")?;
+        .find(|a| {
+            let flag_value = std::mem::take(&mut skip_next);
+            skip_next = matches!(a.as_str(), "--model" | "--lang");
+            !flag_value && !a.starts_with("--")
+        })
+        .ok_or(USAGE)?;
 
     let mut reader = hound::WavReader::open(path)?;
     let spec = reader.spec();
@@ -49,12 +73,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spec.sample_rate
     );
 
-    if !models::parakeet_ready() {
-        models::ensure(&|f, done, total| eprintln!("{f}: {done}/{total}"))?;
+    if !models::ready(model) {
+        models::ensure(model, &|f, done, total| eprintln!("{f}: {done}/{total}"))?;
     }
     let t = Instant::now();
-    let mut transcriber = Transcriber::load(&models::parakeet_dir())?;
-    println!("model loaded in {:.1?}", t.elapsed());
+    let mut transcriber = Transcriber::load(model, &models::dir(model))?;
+    println!("{model} loaded in {:.1?}", t.elapsed());
+    // Parakeet is never told the language, even when one is given.
+    let language = language.filter(|_| model.takes_language());
 
     let mut resampler = To16k::new(spec.sample_rate)?;
     let mut segmenter = Segmenter::new(smoothed(best_vad()));
@@ -76,7 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let secs = seg.samples.len() as f32 / RATE as f32;
         audio_secs += secs;
         let t = Instant::now();
-        let heard = transcriber.transcribe(&seg.samples)?;
+        let heard = transcriber.transcribe(&seg.samples, language)?;
         println!(
             "[{i}] at {at:.2} s, {secs:.1} s in {:.2?}: {}",
             t.elapsed(),

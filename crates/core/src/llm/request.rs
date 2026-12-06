@@ -93,7 +93,14 @@ impl Request {
             base_url: cfg.base_url(provider),
             // Never empty: an empty setting falls back to the default.
             model: cfg.model(provider),
-            system: prompt::system_prompt(cfg.prompt_text(), &cfg.translate_to, &cfg.vocabulary),
+            system: prompt::system_prompt(
+                cfg.prompt_text(),
+                &cfg.translate_to,
+                &cfg.vocabulary,
+                cfg.speech_model
+                    .takes_language()
+                    .then_some(cfg.spoken_language),
+            ),
             transcript: transcript.to_owned(),
         })
     }

@@ -30,7 +30,8 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use ramble_core::config::LANGUAGES;
 use ramble_core::{
-    Config, Engine, Event, HotkeyMode, LoadProblem, Provider, State, Theme, capture, models,
+    Config, Engine, Event, HotkeyMode, Language, LoadProblem, Provider, SpeechModel, StartOptions,
+    State, Theme, capture, models,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -164,6 +165,7 @@ fn main() {
     ui.on_prompt_delete(|| with_app(App::prompt_delete));
     ui.on_prompts_restore(|| with_app(App::prompts_restore));
     ui.on_quick_options_changed(|| with_app(App::quick_options_changed));
+    ui.on_speech_options_changed(|| with_app(App::speech_options_changed));
     ui.on_provider_switched(|i| with_app(move |app| app.provider_switched(i)));
     ui.on_fetch_models(|| with_app(App::fetch_models));
     ui.on_settings_opened(|| with_app(App::settings_opened));
@@ -191,15 +193,20 @@ fn main() {
         with_app(|app| {
             if app.phase == State::Idle {
                 app.ui.set_speech_model_error("".into());
-                app.engine.download_models();
+                app.engine.download_models(app.cfg.speech_model);
             }
         });
     });
-    ui.on_delete_models(|| {
-        with_app(|app| {
-            if app.phase == State::Idle {
+    ui.on_delete_speech_model(|i| {
+        let model = usize::try_from(i)
+            .ok()
+            .and_then(|i| SpeechModel::ALL.get(i).copied());
+        with_app(move |app| {
+            if let Some(model) = model
+                && app.phase == State::Idle
+            {
                 app.ui.set_speech_model_error("".into());
-                app.engine.delete_models();
+                app.engine.delete_models(model);
             }
         });
     });
@@ -520,10 +527,11 @@ impl App {
         // Lists the microphones, too.
         self.fill_settings_page();
         self.set_phase(State::Idle);
-        if models::parakeet_ready() {
+        self.show_speech_choice();
+        if models::ready(self.cfg.speech_model) {
             // Loads in the background; the first recording starts at once.
             self.set_status(LOADING);
-            self.engine.preload();
+            self.engine.preload(self.cfg.speech_model);
         } else {
             self.set_status(IDLE);
         }
@@ -597,6 +605,64 @@ impl App {
         }
     }
 
+    /// The speech model and spoken language above the transcript. A
+    /// model not on disk yet says what its download takes, since the
+    /// next recording fetches it.
+    fn show_speech_choice(&self) {
+        self.ui
+            .set_speech_model_labels(strings(SpeechModel::ALL.iter().map(|&m| {
+                if models::ready(m) {
+                    m.label().to_owned()
+                } else {
+                    format!("{} · {} download", m.label(), m.download_size())
+                }
+            })));
+        let model = SpeechModel::ALL
+            .iter()
+            .position(|&m| m == self.cfg.speech_model)
+            .unwrap_or(0);
+        self.ui.set_speech_model_index(model as i32);
+        self.ui
+            .set_spoken_language_labels(strings(Language::ALL.iter().map(|l| l.name().to_owned())));
+        let language = Language::ALL
+            .iter()
+            .position(|&l| l == self.cfg.spoken_language)
+            .unwrap_or(0);
+        self.ui.set_spoken_language_index(language as i32);
+        self.ui
+            .set_language_detected(!self.cfg.speech_model.takes_language());
+    }
+
+    /// The speech model or spoken language, as picked above the
+    /// transcript: saved at once, like the prompt. A switch to a model on
+    /// disk loads it now, so the next recording starts at once.
+    fn speech_options_changed(&mut self) {
+        let model = usize::try_from(self.ui.get_speech_model_index())
+            .ok()
+            .and_then(|i| SpeechModel::ALL.get(i).copied())
+            .unwrap_or_default();
+        let language = usize::try_from(self.ui.get_spoken_language_index())
+            .ok()
+            .and_then(|i| Language::ALL.get(i).copied())
+            .unwrap_or_default();
+        let switched = model != self.cfg.speech_model;
+        self.cfg.speech_model = model;
+        self.cfg.spoken_language = language;
+        for page in [&mut self.draft, &mut self.page_saved] {
+            page.speech_model = model;
+            page.spoken_language = language;
+        }
+        if let Err(e) = self.save_config() {
+            log::warn!("saving settings: {e:?}");
+        }
+        self.show_speech_choice();
+        self.show_speech_model();
+        if switched && models::ready(model) {
+            self.set_status(LOADING);
+            self.engine.preload(model);
+        }
+    }
+
     /// The big button, the shortcut and the tray's first item: start a
     /// new session, pause it, or resume it.
     fn record_action(&mut self) {
@@ -612,8 +678,7 @@ impl App {
                 self.send_after_stop = false;
                 self.start_asked = true;
                 self.set_status_soon("Starting…");
-                self.engine
-                    .start(self.cfg.input_device.clone(), self.cfg.silence_stop_secs);
+                self.engine.start(StartOptions::from_config(&self.cfg));
             }
             State::Listening => self.engine.pause(),
             State::Paused => self.engine.resume(),
@@ -891,7 +956,10 @@ impl App {
                 }
             }
             Event::ModelProgress(p) => self.ui.set_speech_model_status(p.into()),
-            Event::ModelsChanged => self.show_speech_model(),
+            Event::ModelsChanged => {
+                self.show_speech_model();
+                self.show_speech_choice();
+            }
             Event::ModelReady => {
                 if self.phase == State::Idle && self.ui.get_status() == LOADING {
                     self.set_status(IDLE);

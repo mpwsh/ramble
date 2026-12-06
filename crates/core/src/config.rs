@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::speech::{Language, SpeechModel};
 
 /// Which LLM service writes the summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -315,6 +316,11 @@ pub struct Config {
     /// Read once by [`Config::migrate`], never written.
     #[serde(rename = "instructions", skip_serializing)]
     pub(crate) legacy_instructions: String,
+    /// The model that turns speech into the transcript.
+    pub speech_model: SpeechModel,
+    /// The language spoken, for a model that is told it
+    /// ([`SpeechModel::takes_language`]); kept while another is used.
+    pub spoken_language: Language,
     /// Recording stops by itself after this long without speech.
     pub silence_stop_secs: u32,
     /// Input device by name; empty is the system default.
@@ -366,6 +372,8 @@ impl Default for Config {
             translate_to: String::new(),
             legacy_mode: String::new(),
             legacy_instructions: String::new(),
+            speech_model: SpeechModel::Parakeet,
+            spoken_language: Language::En,
             silence_stop_secs: 10,
             input_device: String::new(),
             auto_copy: true,
@@ -631,13 +639,19 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(path)?;
-    f.write_all(bytes)
+    f.write_all(bytes)?;
+    // On disk before the rename makes it the settings: otherwise a power
+    // cut can leave the renamed file empty.
+    f.sync_all()
 }
 
 #[cfg(not(unix))]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     // %APPDATA% is already per-user on Windows.
-    std::fs::write(path, bytes)
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 #[cfg(test)]
@@ -690,6 +704,29 @@ mod tests {
         assert_eq!(back.model(Provider::Anthropic), "claude-haiku-5-5");
         assert!(back.auto_send);
         assert_eq!(back.theme, Theme::System);
+    }
+
+    #[test]
+    fn settings_from_before_the_speech_choice_keep_using_parakeet() {
+        let back: Config = toml::from_str("provider = \"google\"\n").unwrap();
+        assert_eq!(
+            (back.speech_model, back.spoken_language),
+            (SpeechModel::Parakeet, Language::En)
+        );
+    }
+
+    #[test]
+    fn the_speech_choice_round_trips_through_toml() {
+        let cfg = Config {
+            speech_model: SpeechModel::Canary,
+            spoken_language: Language::Es,
+            ..Config::default()
+        };
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(
+            (back.speech_model, back.spoken_language),
+            (SpeechModel::Canary, Language::Es)
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ fn request(provider: Provider, model: &str) -> Request {
         api_key: "test-key".into(),
         base_url: String::new(),
         model: model.into(),
-        system: system_prompt("Summarize it.", "Spanish", ""),
+        system: system_prompt("Summarize it.", "Spanish", "", None),
         transcript: "so um the thing is we ship friday".into(),
     }
 }
