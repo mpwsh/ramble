@@ -9,7 +9,7 @@
 //!    system's certificates (`ca-certificates` on Debian).
 //! 2. Loads it, which starts ONNX Runtime, and runs it on a few frames.
 //! 3. With `--speech`, also downloads Parakeet (~670 MB) and transcribes
-//!    a second of silence.
+//!    a second of silence; with `--speech canary`, Canary (~1 GB).
 //!
 //! Set `RAMBLE_MODELS_DIR` to keep the models somewhere else. Exits
 //! with an error at the first step that fails.
@@ -17,14 +17,20 @@
 use std::time::Instant;
 
 use ramble_core::segmenter::{FRAME, RATE, Segmenter, silero_vad, smoothed};
-use ramble_core::{Transcriber, models};
+use ramble_core::{Language, SpeechModel, Transcriber, models};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,ort=warn,transcribe_rs=warn"),
     )
     .init();
-    let speech = std::env::args().any(|a| a == "--speech");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let speech = args.iter().position(|a| a == "--speech").map(|i| {
+        match args.get(i + 1).map(String::as_str) {
+            Some("canary") => SpeechModel::Canary,
+            _ => SpeechModel::Parakeet,
+        }
+    });
     println!("models in {}", models::models_dir().display());
 
     let t = Instant::now();
@@ -47,12 +53,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         segmenter.quiet_secs()
     );
 
-    if speech {
+    if let Some(model) = speech {
         let t = Instant::now();
-        models::ensure(&|_, _, _| {})?;
-        let mut transcriber = Transcriber::load(&models::parakeet_dir())?;
-        println!("ok  Parakeet loaded ({:.1?})", t.elapsed());
-        let heard = transcriber.transcribe(&vec![0.0; RATE as usize])?;
+        models::ensure(model, &|_, _, _| {})?;
+        let mut transcriber = Transcriber::load(model, &models::dir(model))?;
+        println!("ok  {model} loaded ({:.1?})", t.elapsed());
+        let language = model.takes_language().then_some(Language::En);
+        let heard = transcriber.transcribe(&vec![0.0; RATE as usize], language)?;
         println!("ok  transcribed 1 s of silence: {:?}", heard.text);
     }
     println!("all checks passed");

@@ -1,4 +1,5 @@
-// Ramble's desktop UI: the record page, the settings sheet and the tray.
+// Ramble's desktop UI: the record page, the dialogues and the tray.
+// The settings sheet is in settings.slint.
 //
 // The window holds no logic: every property is set by main.rs, and
 // every button is a callback. Text the user edits (transcript, result,
@@ -23,19 +24,19 @@
 // - Desktop-sized controls with faint edges, switches for what is on
 //   or off, group headers with a rule.
 
-import { ListView, ScrollView, Palette } from "std-widgets.slint";
+import { Palette } from "std-widgets.slint";
 import { IconSet } from "@lucide";
 import { Theme, Space, Type, ButtonKind } from "theme.slint";
 import {
-    CapsuleButton, IconButton, SwitchRow, SideTabs, Choice, GroupHeader, Note,
-    FormRow, OutLink, TextLink, Field, NoteBox, PickerButton, ShortcutField, Stepper,
+    CapsuleButton, IconButton, TextLink, NoteBox, PickerButton, Spinner,
 } from "controls.slint";
 import { SelectionDialog, QueryDialog, Banner } from "dialogs.slint";
 import { Phase, RecordButton, StopButton, LevelMeter } from "transport.slint";
 import { ResizeEdge, HeaderBar, ResizeEdges } from "window.slint";
+import { SettingsSheet, SpeechModelOnDisk } from "settings.slint";
 
 // main.rs names these.
-export { Phase, ResizeEdge }
+export { Phase, ResizeEdge, SpeechModelOnDisk }
 
 // The app's own fonts, built into the binary: the same letters on
 // Windows, macOS and Linux, whatever the system has. IBM Plex (SIL Open
@@ -75,6 +76,16 @@ export component MainWindow inherits Window {
     in property <string> hotkey-hint;
     in-out property <string> transcript;
     in-out property <string> result;
+
+    // ── Speech model and spoken language, above the transcript ──
+    /// "Parakeet", "Canary · 1 GB download".
+    in property <[string]> speech-model-labels: ["Parakeet"];
+    in-out property <int> speech-model-index;
+    in property <[string]> spoken-language-labels: ["English"];
+    in-out property <int> spoken-language-index;
+    /// The model works out the language itself: the picker says so and
+    /// can't be opened.
+    in property <bool> language-detected: true;
 
     // ── Prompt and language on the main page ──
     in property <[string]> prompt-labels: ["Summary", "Clean text"];
@@ -126,7 +137,6 @@ export component MainWindow inherits Window {
     in-out property <bool> auto-send;
     /// 0: follow the system; 1: light; 2: dark (`Theme::ALL`'s order).
     in-out property <int> theme-index;
-    property <[string]> theme-labels: ["System", "Light", "Dark"];
     /// Why the shortcut was refused; shown under it.
     in property <string> shortcut-error;
     in-out property <bool> auto-copy: true;
@@ -138,10 +148,11 @@ export component MainWindow inherits Window {
     in-out property <string> prompt-edit-text;
     /// The settings tab shown: 0 General, 1 Recording, 2 Prompts, 3 Models.
     in-out property <int> settings-tab;
-    property <[string]> settings-tabs: ["General", "Recording", "Prompts", "Models"];
     in-out property <bool> start-in-tray;
     in property <string> speech-model-name: "Parakeet TDT 0.6B v3";
     in property <bool> speech-model-ready;
+    /// Every speech model with files on disk, each with its own bin.
+    in property <[SpeechModelOnDisk]> speech-models-on-disk;
     /// "Downloaded · 670 MB", "Not downloaded…", or download progress.
     in property <string> speech-model-status;
     /// Why the last download or delete failed; shown in the section.
@@ -171,6 +182,8 @@ export component MainWindow inherits Window {
     callback copy-result();
     callback copy-transcript();
     callback quick-options-changed();
+    /// The speech model or spoken language was picked: saved at once.
+    callback speech-options-changed();
     callback model-picked(int);
     /// The status bar's mic picker is opening: list what is plugged in.
     callback mic-list-wanted();
@@ -207,7 +220,9 @@ export component MainWindow inherits Window {
     /// frame, so the macOS title bar buttons match.
     callback theme-changed(int);
     callback shortcut-capture-cancelled();
-    callback delete-models();
+    /// A bin in Settings → Models, confirmed: delete the model at this
+    /// place in `SpeechModel::ALL`.
+    callback delete-speech-model(int);
 
     /// macOS: the system title bar is hidden and the header is it.
     in property <bool> custom-titlebar;
@@ -230,13 +245,18 @@ export component MainWindow inherits Window {
     /// The transcript is the person's to edit whenever no words are
     /// arriving in it: before, after, and while paused.
     property <bool> transcript-editable: phase == Phase.idle || phase == Phase.paused;
+    /// The speech pickers: not while a recording is open or the mic is
+    /// opening or closing, since a switch reloads the model.
+    property <bool> speech-editable: phase == Phase.idle || phase == Phase.summarizing;
     /// The selection dialogue showing: 0 none, 1 prompt, 2 language,
     /// 3 result model, 4 microphone, 5 what the shortcut does,
     /// 6 provider, 7 the provider's models.
     property <int> picker;
-    /// The query dialogue showing: 0 none, 1 delete the speech model,
+    /// The query dialogue showing: 0 none, 1 delete a speech model,
     /// 2 discard the sheet's changes.
     property <int> query;
+    /// The row of `speech-models-on-disk` the delete question is about.
+    property <int> speech-model-to-delete;
     /// The error put away with its cross; a new one shows again.
     property <string> dismissed-error;
     /// "Edit prompts" was pressed: the instructions box takes the
@@ -245,6 +265,8 @@ export component MainWindow inherits Window {
     /// The model list was asked for with "Show models": show it when it
     /// comes.
     property <bool> awaiting-models;
+    /// Whole seconds the result has been in the writing.
+    property <int> writing-secs;
     /// The error banner is showing.
     property <bool> error-shown: root.status-is-error && root.status != root.dismissed-error;
     /// An error has the banner: the toolbar says what state the app is
@@ -301,6 +323,11 @@ export component MainWindow inherits Window {
         Space.narrow = root.width < 560px;
     }
     changed width => { Space.narrow = root.width < 560px; }
+    changed phase => {
+        if root.phase == Phase.summarizing {
+            root.writing-secs = 0;
+        }
+    }
     changed theme-index => {
         root.apply-theme();
         root.settings-edited();
@@ -425,6 +452,56 @@ export component MainWindow inherits Window {
                         other-clicked => { root.update-dismissed(); }
                     }
 
+                    // How speech becomes the transcript: which model,
+                    // told which language. Placed, not laid out, so the
+                    // model's column can take Prompt's width below and
+                    // the two rows share their edges; a layout reading
+                    // another's width would be a binding loop.
+                    Rectangle {
+                        height: speech-model-column.preferred-height;
+                        speech-model-column := VerticalLayout {
+                            x: 0;
+                            width: prompt-column.width;
+                            spacing: Space.tight;
+                            Text {
+                                height: 24px;
+                                text: "Speech model";
+                                color: Theme.text-quiet;
+                                font-size: Type.small;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            PickerButton {
+                                label: "Speech model";
+                                value: root.speech-model-labels[root.speech-model-index];
+                                enabled: root.speech-editable;
+                                open: root.picker == 9;
+                                clicked => { root.picker = 9; }
+                            }
+                        }
+                        VerticalLayout {
+                            x: prompt-column.width + Space.gap;
+                            width: parent.width - self.x;
+                            spacing: Space.tight;
+                            Text {
+                                height: 24px;
+                                text: "Spoken language";
+                                color: Theme.text-quiet;
+                                font-size: Type.small;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            PickerButton {
+                                label: "Spoken language";
+                                value: root.language-detected ? "Detected automatically"
+                                    : root.spoken-language-labels[root.spoken-language-index];
+                                enabled: root.speech-editable && !root.language-detected;
+                                open: root.picker == 10;
+                                clicked => { root.picker = 10; }
+                            }
+                        }
+                    }
+
                     NoteBox {
                         vertical-stretch: 1;
                         min-height: 72px;
@@ -442,7 +519,7 @@ export component MainWindow inherits Window {
                     // what was said and what comes of it.
                     HorizontalLayout {
                         spacing: Space.gap;
-                        VerticalLayout {
+                        prompt-column := VerticalLayout {
                             horizontal-stretch: 3;
                             spacing: Space.tight;
                             HorizontalLayout {
@@ -520,8 +597,10 @@ export component MainWindow inherits Window {
                             if root.model-picker-labels.length > 0: PickerButton {
                                 x: result-box.header-start - 10px;
                                 y: (result-box.header-height - self.height) / 2;
+                                // Leaves room for the spinner while it shows.
                                 width: min(self.preferred-width,
-                                    result-box.header-end - result-box.header-start + 10px);
+                                    result-box.header-end - result-box.header-start + 10px
+                                    - (root.phase == Phase.summarizing ? writing.width + 8px : 0px));
                                 quiet: true;
                                 label: "Result model";
                                 value: root.model-picker-labels[root.model-picker-index];
@@ -535,6 +614,34 @@ export component MainWindow inherits Window {
                                 height: 28px;
                                 text: "Set up a model";
                                 clicked => { root.open-model-settings(); }
+                            }
+                            // The result is being written: a spinner, and
+                            // how long it has taken, at the header's end.
+                            writing := HorizontalLayout {
+                                x: result-box.header-end - self.width;
+                                y: (result-box.header-height - self.height) / 2;
+                                width: self.preferred-width;
+                                height: 20px;
+                                spacing: 6px;
+                                if root.phase == Phase.summarizing: VerticalLayout {
+                                    alignment: center;
+                                    Spinner {
+                                        label: "Writing the result";
+                                    }
+                                }
+                                Text {
+                                    text: root.phase == Phase.summarizing && root.writing-secs > 0
+                                        ? "\{root.writing-secs} s" : "";
+                                    color: Theme.text-quiet;
+                                    font-size: Type.small;
+                                    vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                            }
+                            Timer {
+                                interval: 1s;
+                                running: root.phase == Phase.summarizing;
+                                triggered => { root.writing-secs += 1; }
                             }
                         }
                 }
@@ -676,605 +783,77 @@ export component MainWindow inherits Window {
         }
     }
 
-    // ── The settings sheet ──
-    // The back arrow at the top; at the foot, a strip that never
-    // scrolls away: Close, or once something changed, Discard changes
-    // and Save. Leaving with changes asks: save them, close without
-    // them, or keep editing. Nothing is half-kept. Escape is the back
-    // arrow, wherever the keyboard is (`escape`, above).
-    if root.settings-open: Rectangle {
+    // ── The settings sheet (settings.slint) ──
+    // Bound to the window's own properties, under the same names.
+    if root.settings-open: SettingsSheet {
         x: 0;
         y: 0;
-
-        VerticalLayout {
-            HeaderBar {
-                is-titlebar: root.custom-titlebar;
-                own-controls: root.own-controls;
-                maximized: root.maximized;
-                drag-window => { root.drag-window(); }
-                zoom-window => { root.zoom-window(); }
-                minimize-window => { root.minimize-window(); }
-                close-window => { root.close-window(); }
-
-                // The page's name in the centre, where "Ramble" was, so the
-                // title stays put; the back arrow at the left, its own
-                // padding hung into the margin.
-                title: "Settings";
-                HorizontalLayout {
-                    padding-left: -6px;
-                    VerticalLayout {
-                        alignment: center;
-                        IconButton {
-                            icon: IconSet.ChevronLeft;
-                            icon-size: 18px;
-                            label: "Back";
-                            clicked => { root.cancel-settings(); }
-                        }
-                    }
-                }
-                Rectangle {
-                    horizontal-stretch: 1;
-                    min-width: 0px;
-                }
-            }
-
-            HorizontalLayout {
-                vertical-stretch: 1;
-                // The sections, down the left.
-                VerticalLayout {
-                    width: Space.narrow ? 112px : 136px;
-                    padding-left: Space.narrow ? 8px : 12px;
-                    padding-top: 8px;
-                    SideTabs {
-                        vertical-stretch: 1;
-                        model: root.settings-tabs;
-                        current <=> root.settings-tab;
-                        label: "Settings sections";
-                        selected => { settings-scroll.content-y = 0; }
-                    }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1000;
-                    max-width: Space.page-max;
-
-                    // Why it was not saved.
-                    if root.settings-note != "": VerticalLayout {
-                        padding-left: Space.page-x;
-                        padding-right: Space.page-x;
-                        padding-top: 12px;
-                        Note {
-                            text: root.settings-note;
-                            error: root.settings-note-is-error;
-                        }
-                    }
-
-                    Rectangle {
-                        vertical-stretch: 1;
-                        settings-scroll := ScrollView {
-                            width: parent.width;
-                            height: parent.height;
-                            VerticalLayout {
-                                alignment: start;
-                                padding-left: Space.page-x;
-                                padding-right: Space.page-x;
-                                padding-top: 12px;
-                                padding-bottom: 28px;
-
-                                if root.settings-tab == 0: VerticalLayout {
-                                    spacing: Space.row;
-                                    accessible-role: tab-panel;
-                                    accessible-label: "General";
-                                    FormRow {
-                                        label: "Theme";
-                                        Choice {
-                                            horizontal-stretch: 1;
-                                            model: root.theme-labels;
-                                            current <=> root.theme-index;
-                                            label: "Theme";
-                                        }
-                                    }
-                                    Rectangle { height: 4px; }
-                                    SwitchRow {
-                                        text: "Send the transcript automatically";
-                                        hint: "When recording stops";
-                                        checked <=> root.auto-send;
-                                    }
-                                    SwitchRow {
-                                        text: "Copy the result automatically";
-                                        checked <=> root.auto-copy;
-                                    }
-                                    SwitchRow {
-                                        text: "Start hidden in the tray";
-                                        checked <=> root.start-in-tray;
-                                    }
-                                }
-
-                                if root.settings-tab == 1: VerticalLayout {
-                                    spacing: Space.gap;
-                                    accessible-role: tab-panel;
-                                    accessible-label: "Recording";
-                                    FormRow {
-                                        label: "Microphone";
-                                        PickerButton {
-                                            horizontal-stretch: 1;
-                                            label: "Microphone";
-                                            value: root.device-labels[root.device-index];
-                                            open: root.picker == 4;
-                                            clicked => { root.picker = 4; }
-                                        }
-                                    }
-                                    FormRow {
-                                        label: "Stop after";
-                                        HorizontalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: Space.row;
-                                            Stepper {
-                                                minimum: 10;
-                                                maximum: 1800;
-                                                value <=> root.silence-secs;
-                                                label: "Seconds of silence before recording stops";
-                                            }
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                text: "of silence";
-                                                color: Theme.text-quiet;
-                                                font-size: Type.body;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                            }
-                                        }
-                                    }
-                                    FormRow {
-                                        label: "Shortcut";
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 6px;
-                                            ShortcutField {
-                                                shortcut: root.hotkey-display;
-                                                capturing <=> root.capturing-shortcut;
-                                                start-capture => { root.shortcut-capture-started(); }
-                                                cancel-capture => { root.shortcut-capture-cancelled(); }
-                                            }
-                                            Note {
-                                                text: root.shortcut-error != "" ? root.shortcut-error
-                                                    : "Click, then press the keys. Backspace clears it";
-                                                error: root.shortcut-error != "";
-                                            }
-                                        }
-                                    }
-                                    FormRow {
-                                        label: "It works by";
-                                        PickerButton {
-                                            horizontal-stretch: 1;
-                                            label: "How the shortcut works";
-                                            value: root.hotkey-mode-labels[root.hotkey-mode-index];
-                                            open: root.picker == 5;
-                                            clicked => { root.picker = 5; }
-                                        }
-                                    }
-                                }
-
-                                if root.settings-tab == 2: VerticalLayout {
-                                    spacing: Space.group;
-                                    accessible-role: tab-panel;
-                                    accessible-label: "Prompts";
-                                    VerticalLayout {
-                                        spacing: Space.row;
-                                        GroupHeader { text: "Vocabulary"; }
-                                        Note {
-                                            text: "Words the speech model gets wrong, spelled your way. Every prompt uses them";
-                                        }
-                                        NoteBox {
-                                            height: 72px;
-                                            text <=> root.vocabulary;
-                                            label: "Vocabulary";
-                                            font-size: Type.body;
-                                            placeholder-text: "LiteLLM, Kubernetes, kubectl, Slint";
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        spacing: Space.row;
-                                        GroupHeader { text: "Prompts"; }
-                                        Note {
-                                            text: "What to make of what you said. Pick one before you send";
-                                        }
-                                        // One box, like the fields. One stop for
-                                        // Tab; the arrows move through it.
-                                        Rectangle {
-                                            height: 172px;
-                                            background: Theme.surface;
-                                            border-radius: 14px;
-                                            border-width: list-keys.has-focus ? 2px : 1px;
-                                            border-color: list-keys.has-focus ? Theme.accent-text : Theme.edge;
-                                            list-keys := FocusScope {
-                                                key-pressed(event) => {
-                                                    if event.text == Key.DownArrow
-                                                        && root.prompt-edit-index < root.prompt-items.length - 1 {
-                                                        root.prompt-edit-selected(root.prompt-edit-index + 1);
-                                                        return accept;
-                                                    }
-                                                    if event.text == Key.UpArrow && root.prompt-edit-index > 0 {
-                                                        root.prompt-edit-selected(root.prompt-edit-index - 1);
-                                                        return accept;
-                                                    }
-                                                    reject
-                                                }
-                                                prompt-list := ListView {
-                                                    x: 2px;
-                                                    y: 6px;
-                                                    width: parent.width - 4px;
-                                                    height: parent.height - 12px;
-                                                    accessible-label: "Prompts";
-                                                    // Follows the editor: the prompt
-                                                    // opened in it is scrolled to.
-                                                    property <int> open-prompt: root.prompt-edit-index;
-                                                    changed open-prompt => {
-                                                        self.ensure-row-visible(self.open-prompt, ScrollBehavior.instant);
-                                                    }
-                                                    for item[i] in root.prompt-items: Rectangle {
-                                                        height: 40px;
-                                                        accessible-role: list-item;
-                                                        accessible-label: item.text;
-                                                        accessible-item-selectable: true;
-                                                        accessible-item-selected: i == root.prompt-edit-index;
-                                                        accessible-action-default => { root.prompt-edit-selected(i); }
-                                                        Rectangle {
-                                                            x: 4px;
-                                                            y: 2px;
-                                                            width: parent.width - 8px;
-                                                            height: parent.height - 4px;
-                                                            border-radius: 8px;
-                                                            background: i == root.prompt-edit-index ? Theme.chosen
-                                                                : prompt-touch.pressed ? Theme.pressed
-                                                                : prompt-touch.has-hover ? Theme.hover : transparent;
-                                                            // The open one: a bar of the accent at
-                                                            // its leading edge, as well as the fill.
-                                                            if i == root.prompt-edit-index: Rectangle {
-                                                                x: 0;
-                                                                y: (parent.height - self.height) / 2;
-                                                                width: 3px;
-                                                                height: 18px;
-                                                                border-radius: 1.5px;
-                                                                background: Theme.accent;
-                                                            }
-                                                        }
-                                                        Text {
-                                                            x: 18px;
-                                                            width: parent.width - 36px;
-                                                            text: item.text;
-                                                            color: Theme.text;
-                                                            font-size: Type.body;
-                                                            font-weight: i == root.prompt-edit-index ? 600 : 500;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
-                                                            accessible-role: none;
-                                                        }
-                                                        prompt-touch := TouchArea {
-                                                            mouse-cursor: pointer;
-                                                            clicked => { root.prompt-edit-selected(i); }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            // When the tab opens, once the list is laid
-                                            // out: before that its rows have no height
-                                            // to scroll by.
-                                            Timer {
-                                                interval: 1ms;
-                                                triggered => {
-                                                    self.running = false;
-                                                    prompt-list.ensure-row-visible(root.prompt-edit-index, ScrollBehavior.instant);
-                                                }
-                                            }
-                                        }
-                                        HorizontalLayout {
-                                            spacing: Space.row;
-                                            CapsuleButton {
-                                                text: "Add prompt";
-                                                clicked => { root.prompt-add(); }
-                                            }
-                                            CapsuleButton {
-                                                text: "Delete prompt";
-                                                kind: ButtonKind.negative;
-                                                // One prompt always stays: there must be
-                                                // one to send with.
-                                                enabled: root.prompt-items.length > 1;
-                                                clicked => { root.prompt-delete(); }
-                                            }
-                                            Rectangle { horizontal-stretch: 1; }
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        spacing: Space.gap;
-                                        FormRow {
-                                            label: "Name";
-                                            Field {
-                                                text <=> root.prompt-edit-name;
-                                                label: "Prompt name";
-                                                edited => { root.prompt-edited(); }
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            spacing: Space.row;
-                                            Text {
-                                                text: "Instructions";
-                                                color: Theme.text-quiet;
-                                                font-size: Type.body;
-                                            }
-                                            // Once laid out: the page scrolled
-                                            // down to the box "Edit prompts" opened.
-                                            scroll-to-editor := Timer {
-                                                interval: 1ms;
-                                                running: false;
-                                                triggered => {
-                                                    self.running = false;
-                                                    settings-scroll.content-y = min(0px,
-                                                        settings-scroll.visible-height
-                                                            - settings-scroll.content-height);
-                                                }
-                                            }
-                                            NoteBox {
-                                                height: 176px;
-                                                text <=> root.prompt-edit-text;
-                                                label: "Prompt instructions";
-                                                font-size: Type.body;
-                                                placeholder-text: "Write it as …, in bullet points, under 100 words";
-                                                edited => { root.prompt-edited(); }
-                                                // Opened with "Edit prompts": ready
-                                                // to type.
-                                                init => {
-                                                    if root.focus-prompt-text {
-                                                        root.focus-prompt-text = false;
-                                                        self.take-focus();
-                                                        scroll-to-editor.running = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        HorizontalLayout {
-                                            CapsuleButton {
-                                                text: "Restore built-in prompts";
-                                                clicked => { root.prompts-restore(); }
-                                            }
-                                            Rectangle { horizontal-stretch: 1; }
-                                        }
-                                    }
-                                }
-
-                                if root.settings-tab == 3: VerticalLayout {
-                                    spacing: Space.group;
-                                    accessible-role: tab-panel;
-                                    accessible-label: "Models";
-
-                                    // Result: what turns the transcript into the
-                                    // result, a service or a local server.
-                                    VerticalLayout {
-                                        spacing: Space.gap;
-                                        VerticalLayout {
-                                            spacing: Space.row;
-                                            GroupHeader { text: "Result"; }
-                                            Note {
-                                                text: root.local-server
-                                                    ? "Writes the result on this computer. Nothing leaves it"
-                                                    : "Writes the result. Needs an API key from the service";
-                                            }
-                                        }
-                                        FormRow {
-                                            label: "Provider";
-                                            PickerButton {
-                                                horizontal-stretch: 1;
-                                                label: "Result provider";
-                                                value: root.provider-labels[root.provider-index];
-                                                open: root.picker == 6;
-                                                clicked => { root.picker = 6; }
-                                            }
-                                        }
-                                        if !root.local-server: FormRow {
-                                            label: "API key";
-                                            VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                spacing: 2px;
-                                                Field {
-                                                    input-type: InputType.password;
-                                                    text <=> root.api-key;
-                                                    label: "API key";
-                                                    placeholder-text: root.api-key-placeholder;
-                                                }
-                                                HorizontalLayout {
-                                                    alignment: start;
-                                                    padding-left: 10px;
-                                                    OutLink {
-                                                        text: root.key-link;
-                                                        clicked => { root.open-key-page(); }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if root.local-server: FormRow {
-                                            label: "Server";
-                                            VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                spacing: 2px;
-                                                Field {
-                                                    text <=> root.server-url;
-                                                    label: "Server address";
-                                                    placeholder-text: "http://localhost:11434/v1";
-                                                }
-                                                HorizontalLayout {
-                                                    padding-left: 14px;
-                                                    padding-top: 4px;
-                                                    Note {
-                                                        text: "Ollama: localhost:11434/v1 · LM Studio: localhost:1234/v1";
-                                                    }
-                                                }
-                                                HorizontalLayout {
-                                                    alignment: start;
-                                                    padding-left: 10px;
-                                                    OutLink {
-                                                        text: root.key-link;
-                                                        clicked => { root.open-key-page(); }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        FormRow {
-                                            label: "Model";
-                                            VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                spacing: 6px;
-                                                Field {
-                                                    text <=> root.model;
-                                                    label: "Result model";
-                                                    font-family: Type.mono;
-                                                }
-                                                // Asks the provider, then offers
-                                                // what it has in a dialogue.
-                                                HorizontalLayout {
-                                                    alignment: start;
-                                                    CapsuleButton {
-                                                        text: root.fetching-models ? "Loading" : "Show models";
-                                                        enabled: !root.fetching-models;
-                                                        clicked => {
-                                                            root.awaiting-models = true;
-                                                            root.fetch-models();
-                                                        }
-                                                    }
-                                                }
-                                                if root.model-error != "": HorizontalLayout {
-                                                    padding-left: 14px;
-                                                    Note {
-                                                        text: root.model-error;
-                                                        error: true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Speech: runs here; download, delete, find
-                                    // on disk.
-                                    VerticalLayout {
-                                        spacing: Space.gap;
-                                        VerticalLayout {
-                                            spacing: Space.row;
-                                            GroupHeader { text: "Speech"; }
-                                            Note {
-                                                text: "Turns your voice into the transcript, on this computer";
-                                            }
-                                        }
-                                        FormRow {
-                                            label: "Model";
-                                            VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                spacing: 2px;
-                                                padding-top: 8px;
-                                                Text {
-                                                    text: root.speech-model-name;
-                                                    color: Theme.text;
-                                                    font-size: Type.body;
-                                                    font-weight: 600;
-                                                    wrap: word-wrap;
-                                                }
-                                                Note { text: "25 European languages, English and Spanish included"; }
-                                                Note { text: root.speech-model-status; }
-                                                if root.speech-model-error != "": Note {
-                                                    text: root.speech-model-error;
-                                                    error: true;
-                                                }
-                                            }
-                                        }
-                                        FormRow {
-                                            HorizontalLayout {
-                                                horizontal-stretch: 1;
-                                                spacing: Space.row;
-                                                // What is offered first, then the plain
-                                        // one, then the one that deletes.
-                                        if !root.speech-model-ready: CapsuleButton {
-                                            text: root.phase == Phase.preparing ? "Downloading" : "Download now";
-                                            enabled: root.phase == Phase.idle;
-                                            clicked => { root.download-models(); }
-                                        }
-                                        CapsuleButton {
-                                            text: "Open folder";
-                                            clicked => { root.open-models-folder(); }
-                                        }
-                                        if root.speech-model-ready: CapsuleButton {
-                                            text: "Delete model";
-                                            kind: ButtonKind.negative;
-                                            enabled: root.phase == Phase.idle;
-                                            // Asks first: getting it back is a
-                                            // 670 MB download.
-                                            clicked => { root.query = 1; }
-                                        }
-                                        Rectangle { horizontal-stretch: 1; }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        // More below: the page's bottom edge fades.
-                        if settings-scroll.content-height + settings-scroll.content-y
-                            > settings-scroll.visible-height + 4px: Rectangle {
-                            y: parent.height - self.height;
-                            height: 28px;
-                            background: @linear-gradient(180deg,
-                                Theme.page.transparentize(1) 0%,
-                                Theme.page 100%);
-                        }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-            }
-
-            // The sheet's buttons, in a strip that stays on screen at
-            // every height: the page scrolls above it. Close, or once
-            // something changed, Discard changes and Save.
-            Rectangle {
-                height: 48px;
-                background: Theme.bar;
-                Rectangle {
-                    y: 0;
-                    height: 1px;
-                    background: Theme.rule;
-                }
-                HorizontalLayout {
-                    padding-left: Space.page-x;
-                    padding-right: Space.page-x;
-                    spacing: Space.row;
-                    alignment: end;
-                    if root.settings-dirty: VerticalLayout {
-                        alignment: center;
-                        CapsuleButton {
-                            text: "Discard changes";
-                            clicked => {
-                                root.end-capture();
-                                root.revert-settings();
-                            }
-                        }
-                    }
-                    if !root.settings-dirty: VerticalLayout {
-                        alignment: center;
-                        CapsuleButton {
-                            text: "Close";
-                            clicked => { root.cancel-settings(); }
-                        }
-                    }
-                    if root.settings-dirty: VerticalLayout {
-                        alignment: center;
-                        CapsuleButton {
-                            text: "Save";
-                            kind: ButtonKind.primary;
-                            clicked => {
-                                root.end-capture();
-                                root.save-settings();
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        width: root.width;
+        height: root.height;
+        api-key-placeholder: root.api-key-placeholder;
+        custom-titlebar: root.custom-titlebar;
+        device-labels: root.device-labels;
+        fetching-models: root.fetching-models;
+        hotkey-display: root.hotkey-display;
+        hotkey-mode-labels: root.hotkey-mode-labels;
+        key-link: root.key-link;
+        local-server: root.local-server;
+        maximized: root.maximized;
+        model-error: root.model-error;
+        own-controls: root.own-controls;
+        phase: root.phase;
+        prompt-items: root.prompt-items;
+        provider-labels: root.provider-labels;
+        settings-dirty: root.settings-dirty;
+        settings-note: root.settings-note;
+        settings-note-is-error: root.settings-note-is-error;
+        shortcut-error: root.shortcut-error;
+        speech-model-error: root.speech-model-error;
+        speech-model-name: root.speech-model-name;
+        speech-model-ready: root.speech-model-ready;
+        speech-model-status: root.speech-model-status;
+        speech-models-on-disk: root.speech-models-on-disk;
+        speech-model-to-delete <=> root.speech-model-to-delete;
+        api-key <=> root.api-key;
+        auto-copy <=> root.auto-copy;
+        auto-send <=> root.auto-send;
+        awaiting-models <=> root.awaiting-models;
+        cancel-settings => { root.cancel-settings(); }
+        capturing-shortcut <=> root.capturing-shortcut;
+        close-window => { root.close-window(); }
+        device-index <=> root.device-index;
+        download-models => { root.download-models(); }
+        drag-window => { root.drag-window(); }
+        end-capture => { root.end-capture(); }
+        fetch-models => { root.fetch-models(); }
+        focus-prompt-text <=> root.focus-prompt-text;
+        hotkey-mode-index <=> root.hotkey-mode-index;
+        minimize-window => { root.minimize-window(); }
+        model <=> root.model;
+        open-key-page => { root.open-key-page(); }
+        open-models-folder => { root.open-models-folder(); }
+        picker <=> root.picker;
+        prompt-add => { root.prompt-add(); }
+        prompt-delete => { root.prompt-delete(); }
+        prompt-edit-index <=> root.prompt-edit-index;
+        prompt-edit-name <=> root.prompt-edit-name;
+        prompt-edit-selected(a0) => { root.prompt-edit-selected(a0); }
+        prompt-edit-text <=> root.prompt-edit-text;
+        prompt-edited => { root.prompt-edited(); }
+        prompts-restore => { root.prompts-restore(); }
+        provider-index <=> root.provider-index;
+        query <=> root.query;
+        revert-settings => { root.revert-settings(); }
+        save-settings => { root.save-settings(); }
+        server-url <=> root.server-url;
+        settings-tab <=> root.settings-tab;
+        shortcut-capture-cancelled => { root.shortcut-capture-cancelled(); }
+        shortcut-capture-started => { root.shortcut-capture-started(); }
+        silence-secs <=> root.silence-secs;
+        start-in-tray <=> root.start-in-tray;
+        theme-index <=> root.theme-index;
+        vocabulary <=> root.vocabulary;
+        zoom-window => { root.zoom-window(); }
     }
 
     // ── Dialogues, over everything ──
@@ -1289,20 +868,26 @@ export component MainWindow inherits Window {
             : root.picker == 4 ? "Microphone"
             : root.picker == 5 ? "The shortcut works by"
             : root.picker == 6 ? "Provider"
-            : root.picker == 8 ? "Microphone" : "Models";
+            : root.picker == 8 ? "Microphone"
+            : root.picker == 9 ? "Speech model"
+            : root.picker == 10 ? "Spoken language" : "Models";
         model: root.picker == 1 ? root.prompt-labels
             : root.picker == 2 ? root.language-labels
             : root.picker == 3 ? root.model-picker-labels
             : root.picker == 4 || root.picker == 8 ? root.device-labels
             : root.picker == 5 ? root.hotkey-mode-labels
-            : root.picker == 6 ? root.provider-labels : root.model-choices;
+            : root.picker == 6 ? root.provider-labels
+            : root.picker == 9 ? root.speech-model-labels
+            : root.picker == 10 ? root.spoken-language-labels : root.model-choices;
         // The model typed in the field is not known to be on the list.
         current: root.picker == 1 ? root.prompt-index
             : root.picker == 2 ? root.language-index
             : root.picker == 3 ? root.model-picker-index
             : root.picker == 4 || root.picker == 8 ? root.device-index
             : root.picker == 5 ? root.hotkey-mode-index
-            : root.picker == 6 ? root.provider-index : -1;
+            : root.picker == 6 ? root.provider-index
+            : root.picker == 9 ? root.speech-model-index
+            : root.picker == 10 ? root.spoken-language-index : -1;
         current-text: root.picker == 7 ? root.model : "";
         action: root.picker == 1 ? "Edit prompts" : "";
         picked(i) => {
@@ -1327,6 +912,12 @@ export component MainWindow inherits Window {
             } else if root.picker == 8 {
                 root.device-index = i;
                 root.mic-picked(i);
+            } else if root.picker == 9 {
+                root.speech-model-index = i;
+                root.speech-options-changed();
+            } else if root.picker == 10 {
+                root.spoken-language-index = i;
+                root.speech-options-changed();
             }
             root.picker = 0;
         }
@@ -1343,13 +934,14 @@ export component MainWindow inherits Window {
         y: 0;
         width: root.width;
         height: root.height;
-        title: "Delete the speech model?";
-        body: "Your next recording downloads it again: about 670 MB.";
+        property <SpeechModelOnDisk> doomed: root.speech-models-on-disk[root.speech-model-to-delete];
+        title: "Delete \{self.doomed.name}?";
+        body: "Recording with it downloads it again: about \{self.doomed.download-size}.";
         confirm: "Delete model";
         negative: true;
         confirmed => {
             root.query = 0;
-            root.delete-models();
+            root.delete-speech-model(self.doomed.model);
         }
         cancelled => { root.query = 0; }
     }

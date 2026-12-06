@@ -1,0 +1,737 @@
+// Ramble's settings sheet: the sections down the left, the page for
+// the one picked, and the strip of buttons at the foot. MainWindow
+// (app.slint) shows it, and every property here is one of the
+// window's, bound under the same name: main.rs sets the window's.
+
+import { ListView, ScrollView } from "std-widgets.slint";
+import { IconSet } from "@lucide";
+import { Theme, Space, Type, ButtonKind } from "theme.slint";
+import {
+    CapsuleButton, IconButton, SwitchRow, SideTabs, Choice, GroupHeader, Note, FormRow,
+    OutLink, Field, NoteBox, PickerButton, ShortcutField, Stepper,
+} from "controls.slint";
+import { Phase } from "transport.slint";
+import { HeaderBar } from "window.slint";
+
+// The back arrow at the top; at the foot, a strip that never
+// scrolls away: Close, or once something changed, Discard changes
+// and Save. Leaving with changes asks: save them, close without
+// them, or keep editing. Nothing is half-kept. Escape is the back
+// arrow, wherever the keyboard is (`escape`, in app.slint).
+/// A speech model with files on disk, for Settings → Models.
+export struct SpeechModelOnDisk {
+    /// Its place in `SpeechModel::ALL`.
+    model: int,
+    /// "Canary 1B v2".
+    name: string,
+    /// What it takes: "1031 MB", or "Partly downloaded · 300 MB".
+    size: string,
+    /// What getting it back takes: "1 GB".
+    download-size: string,
+}
+
+export component SettingsSheet inherits Rectangle {
+    // Every property and callback below is MainWindow's under the same
+    // name (app.slint says what each holds); main.rs sets the window's.
+
+    // ── The settings ──
+    in-out property <string> api-key;
+    in property <string> api-key-placeholder;
+    in-out property <bool> auto-copy;
+    in-out property <bool> auto-send;
+    in-out property <int> device-index;
+    in property <[string]> device-labels;
+    in property <bool> fetching-models;
+    in property <string> hotkey-display;
+    in-out property <int> hotkey-mode-index;
+    in property <[string]> hotkey-mode-labels;
+    in property <string> key-link;
+    in property <bool> local-server;
+    in-out property <string> model;
+    in property <string> model-error;
+    in-out property <int> prompt-edit-index;
+    in-out property <string> prompt-edit-name;
+    in-out property <string> prompt-edit-text;
+    in property <[StandardListViewItem]> prompt-items;
+    in-out property <int> provider-index;
+    in property <[string]> provider-labels;
+    in-out property <string> server-url;
+    in property <bool> settings-dirty;
+    in property <string> settings-note;
+    in property <bool> settings-note-is-error;
+    in-out property <int> settings-tab;
+    in property <string> shortcut-error;
+    in-out property <int> silence-secs;
+    in property <string> speech-model-error;
+    in property <string> speech-model-name;
+    in property <bool> speech-model-ready;
+    in property <string> speech-model-status;
+    in property <[SpeechModelOnDisk]> speech-models-on-disk;
+    in-out property <bool> start-in-tray;
+    in-out property <int> theme-index;
+    in-out property <string> vocabulary;
+
+    // ── The window's state the sheet reads or moves ──
+    in-out property <bool> awaiting-models;
+    in-out property <bool> capturing-shortcut;
+    in property <bool> custom-titlebar;
+    in-out property <bool> focus-prompt-text;
+    in property <bool> maximized;
+    in property <bool> own-controls;
+    in property <Phase> phase;
+    in-out property <int> picker;
+    in-out property <int> query;
+    /// The row of `speech-models-on-disk` whose bin was pressed.
+    in-out property <int> speech-model-to-delete;
+
+    // ── Done by the window or main.rs ──
+    callback cancel-settings();
+    callback close-window();
+    callback download-models();
+    callback drag-window();
+    callback end-capture();
+    callback fetch-models();
+    callback minimize-window();
+    callback open-key-page();
+    callback open-models-folder();
+    callback prompt-add();
+    callback prompt-delete();
+    callback prompt-edit-selected(int);
+    callback prompt-edited();
+    callback prompts-restore();
+    callback revert-settings();
+    callback save-settings();
+    callback shortcut-capture-cancelled();
+    callback shortcut-capture-started();
+    callback zoom-window();
+
+    property <[string]> settings-tabs: ["General", "Recording", "Prompts", "Models"];
+    property <[string]> theme-labels: ["System", "Light", "Dark"];
+
+    VerticalLayout {
+        HeaderBar {
+            is-titlebar: root.custom-titlebar;
+            own-controls: root.own-controls;
+            maximized: root.maximized;
+            drag-window => { root.drag-window(); }
+            zoom-window => { root.zoom-window(); }
+            minimize-window => { root.minimize-window(); }
+            close-window => { root.close-window(); }
+
+            // The page's name in the centre, where "Ramble" was, so the
+            // title stays put; the back arrow at the left, its own
+            // padding hung into the margin.
+            title: "Settings";
+            HorizontalLayout {
+                padding-left: -6px;
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: IconSet.ChevronLeft;
+                        icon-size: 18px;
+                        label: "Back";
+                        clicked => { root.cancel-settings(); }
+                    }
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // The sections, down the left.
+            VerticalLayout {
+                width: Space.narrow ? 112px : 136px;
+                padding-left: Space.narrow ? 8px : 12px;
+                padding-top: 8px;
+                SideTabs {
+                    vertical-stretch: 1;
+                    model: root.settings-tabs;
+                    current <=> root.settings-tab;
+                    label: "Settings sections";
+                    selected => { settings-scroll.content-y = 0; }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1000;
+                max-width: Space.page-max;
+
+                // Why it was not saved.
+                if root.settings-note != "": VerticalLayout {
+                    padding-left: Space.page-x;
+                    padding-right: Space.page-x;
+                    padding-top: 12px;
+                    Note {
+                        text: root.settings-note;
+                        error: root.settings-note-is-error;
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    settings-scroll := ScrollView {
+                        width: parent.width;
+                        height: parent.height;
+                        VerticalLayout {
+                            alignment: start;
+                            padding-left: Space.page-x;
+                            padding-right: Space.page-x;
+                            padding-top: 12px;
+                            padding-bottom: 28px;
+
+                            if root.settings-tab == 0: VerticalLayout {
+                                spacing: Space.row;
+                                accessible-role: tab-panel;
+                                accessible-label: "General";
+                                FormRow {
+                                    label: "Theme";
+                                    Choice {
+                                        horizontal-stretch: 1;
+                                        model: root.theme-labels;
+                                        current <=> root.theme-index;
+                                        label: "Theme";
+                                    }
+                                }
+                                Rectangle { height: 4px; }
+                                SwitchRow {
+                                    text: "Send the transcript automatically";
+                                    hint: "When recording stops";
+                                    checked <=> root.auto-send;
+                                }
+                                SwitchRow {
+                                    text: "Copy the result automatically";
+                                    checked <=> root.auto-copy;
+                                }
+                                SwitchRow {
+                                    text: "Start hidden in the tray";
+                                    checked <=> root.start-in-tray;
+                                }
+                            }
+
+                            if root.settings-tab == 1: VerticalLayout {
+                                spacing: Space.gap;
+                                accessible-role: tab-panel;
+                                accessible-label: "Recording";
+                                FormRow {
+                                    label: "Microphone";
+                                    PickerButton {
+                                        horizontal-stretch: 1;
+                                        label: "Microphone";
+                                        value: root.device-labels[root.device-index];
+                                        open: root.picker == 4;
+                                        clicked => { root.picker = 4; }
+                                    }
+                                }
+                                FormRow {
+                                    label: "Stop after";
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: Space.row;
+                                        Stepper {
+                                            minimum: 10;
+                                            maximum: 1800;
+                                            value <=> root.silence-secs;
+                                            label: "Seconds of silence before recording stops";
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: "of silence";
+                                            color: Theme.text-quiet;
+                                            font-size: Type.body;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                                FormRow {
+                                    label: "Shortcut";
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 6px;
+                                        ShortcutField {
+                                            shortcut: root.hotkey-display;
+                                            capturing <=> root.capturing-shortcut;
+                                            start-capture => { root.shortcut-capture-started(); }
+                                            cancel-capture => { root.shortcut-capture-cancelled(); }
+                                        }
+                                        Note {
+                                            text: root.shortcut-error != "" ? root.shortcut-error
+                                                : "Click, then press the keys. Backspace clears it";
+                                            error: root.shortcut-error != "";
+                                        }
+                                    }
+                                }
+                                FormRow {
+                                    label: "It works by";
+                                    PickerButton {
+                                        horizontal-stretch: 1;
+                                        label: "How the shortcut works";
+                                        value: root.hotkey-mode-labels[root.hotkey-mode-index];
+                                        open: root.picker == 5;
+                                        clicked => { root.picker = 5; }
+                                    }
+                                }
+                            }
+
+                            if root.settings-tab == 2: VerticalLayout {
+                                spacing: Space.group;
+                                accessible-role: tab-panel;
+                                accessible-label: "Prompts";
+                                VerticalLayout {
+                                    spacing: Space.row;
+                                    GroupHeader { text: "Vocabulary"; }
+                                    Note {
+                                        text: "Words the speech model gets wrong, spelled your way. Every prompt uses them";
+                                    }
+                                    NoteBox {
+                                        height: 72px;
+                                        text <=> root.vocabulary;
+                                        label: "Vocabulary";
+                                        font-size: Type.body;
+                                        placeholder-text: "LiteLLM, Kubernetes, kubectl, Slint";
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: Space.row;
+                                    GroupHeader { text: "Prompts"; }
+                                    Note {
+                                        text: "What to make of what you said. Pick one before you send";
+                                    }
+                                    // One box, like the fields. One stop for
+                                    // Tab; the arrows move through it.
+                                    Rectangle {
+                                        height: 172px;
+                                        background: Theme.surface;
+                                        border-radius: 14px;
+                                        border-width: list-keys.has-focus ? 2px : 1px;
+                                        border-color: list-keys.has-focus ? Theme.accent-text : Theme.edge;
+                                        list-keys := FocusScope {
+                                            key-pressed(event) => {
+                                                if event.text == Key.DownArrow
+                                                    && root.prompt-edit-index < root.prompt-items.length - 1 {
+                                                    root.prompt-edit-selected(root.prompt-edit-index + 1);
+                                                    return accept;
+                                                }
+                                                if event.text == Key.UpArrow && root.prompt-edit-index > 0 {
+                                                    root.prompt-edit-selected(root.prompt-edit-index - 1);
+                                                    return accept;
+                                                }
+                                                reject
+                                            }
+                                            prompt-list := ListView {
+                                                x: 2px;
+                                                y: 6px;
+                                                width: parent.width - 4px;
+                                                height: parent.height - 12px;
+                                                accessible-label: "Prompts";
+                                                // Follows the editor: the prompt
+                                                // opened in it is scrolled to.
+                                                property <int> open-prompt: root.prompt-edit-index;
+                                                changed open-prompt => {
+                                                    self.ensure-row-visible(self.open-prompt, ScrollBehavior.instant);
+                                                }
+                                                for item[i] in root.prompt-items: Rectangle {
+                                                    height: 40px;
+                                                    accessible-role: list-item;
+                                                    accessible-label: item.text;
+                                                    accessible-item-selectable: true;
+                                                    accessible-item-selected: i == root.prompt-edit-index;
+                                                    accessible-action-default => { root.prompt-edit-selected(i); }
+                                                    Rectangle {
+                                                        x: 4px;
+                                                        y: 2px;
+                                                        width: parent.width - 8px;
+                                                        height: parent.height - 4px;
+                                                        border-radius: 8px;
+                                                        background: i == root.prompt-edit-index ? Theme.chosen
+                                                            : prompt-touch.pressed ? Theme.pressed
+                                                            : prompt-touch.has-hover ? Theme.hover : transparent;
+                                                        // The open one: a bar of the accent at
+                                                        // its leading edge, as well as the fill.
+                                                        if i == root.prompt-edit-index: Rectangle {
+                                                            x: 0;
+                                                            y: (parent.height - self.height) / 2;
+                                                            width: 3px;
+                                                            height: 18px;
+                                                            border-radius: 1.5px;
+                                                            background: Theme.accent;
+                                                        }
+                                                    }
+                                                    Text {
+                                                        x: 18px;
+                                                        width: parent.width - 36px;
+                                                        text: item.text;
+                                                        color: Theme.text;
+                                                        font-size: Type.body;
+                                                        font-weight: i == root.prompt-edit-index ? 600 : 500;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                        accessible-role: none;
+                                                    }
+                                                    prompt-touch := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.prompt-edit-selected(i); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // When the tab opens, once the list is laid
+                                        // out: before that its rows have no height
+                                        // to scroll by.
+                                        Timer {
+                                            interval: 1ms;
+                                            triggered => {
+                                                self.running = false;
+                                                prompt-list.ensure-row-visible(root.prompt-edit-index, ScrollBehavior.instant);
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: Space.row;
+                                        CapsuleButton {
+                                            text: "Add prompt";
+                                            clicked => { root.prompt-add(); }
+                                        }
+                                        CapsuleButton {
+                                            text: "Delete prompt";
+                                            kind: ButtonKind.negative;
+                                            // One prompt always stays: there must be
+                                            // one to send with.
+                                            enabled: root.prompt-items.length > 1;
+                                            clicked => { root.prompt-delete(); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: Space.gap;
+                                    FormRow {
+                                        label: "Name";
+                                        Field {
+                                            text <=> root.prompt-edit-name;
+                                            label: "Prompt name";
+                                            edited => { root.prompt-edited(); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: Space.row;
+                                        Text {
+                                            text: "Instructions";
+                                            color: Theme.text-quiet;
+                                            font-size: Type.body;
+                                        }
+                                        // Once laid out: the page scrolled
+                                        // down to the box "Edit prompts" opened.
+                                        scroll-to-editor := Timer {
+                                            interval: 1ms;
+                                            running: false;
+                                            triggered => {
+                                                self.running = false;
+                                                settings-scroll.content-y = min(0px,
+                                                    settings-scroll.visible-height
+                                                        - settings-scroll.content-height);
+                                            }
+                                        }
+                                        NoteBox {
+                                            height: 176px;
+                                            text <=> root.prompt-edit-text;
+                                            label: "Prompt instructions";
+                                            font-size: Type.body;
+                                            placeholder-text: "Write it as …, in bullet points, under 100 words";
+                                            edited => { root.prompt-edited(); }
+                                            // Opened with "Edit prompts": ready
+                                            // to type.
+                                            init => {
+                                                if root.focus-prompt-text {
+                                                    root.focus-prompt-text = false;
+                                                    self.take-focus();
+                                                    scroll-to-editor.running = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        CapsuleButton {
+                                            text: "Restore built-in prompts";
+                                            clicked => { root.prompts-restore(); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                }
+                            }
+
+                            if root.settings-tab == 3: VerticalLayout {
+                                spacing: Space.group;
+                                accessible-role: tab-panel;
+                                accessible-label: "Models";
+
+                                // Result: what turns the transcript into the
+                                // result, a service or a local server.
+                                VerticalLayout {
+                                    spacing: Space.gap;
+                                    VerticalLayout {
+                                        spacing: Space.row;
+                                        GroupHeader { text: "Result"; }
+                                        Note {
+                                            text: root.local-server
+                                                ? "Writes the result on this computer. Nothing leaves it"
+                                                : "Writes the result. Needs an API key from the service";
+                                        }
+                                    }
+                                    FormRow {
+                                        label: "Provider";
+                                        PickerButton {
+                                            horizontal-stretch: 1;
+                                            label: "Result provider";
+                                            value: root.provider-labels[root.provider-index];
+                                            open: root.picker == 6;
+                                            clicked => { root.picker = 6; }
+                                        }
+                                    }
+                                    if !root.local-server: FormRow {
+                                        label: "API key";
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            Field {
+                                                input-type: InputType.password;
+                                                text <=> root.api-key;
+                                                label: "API key";
+                                                placeholder-text: root.api-key-placeholder;
+                                            }
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                padding-left: 10px;
+                                                OutLink {
+                                                    text: root.key-link;
+                                                    clicked => { root.open-key-page(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.local-server: FormRow {
+                                        label: "Server";
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            Field {
+                                                text <=> root.server-url;
+                                                label: "Server address";
+                                                placeholder-text: "http://localhost:11434/v1";
+                                            }
+                                            HorizontalLayout {
+                                                padding-left: 14px;
+                                                padding-top: 4px;
+                                                Note {
+                                                    text: "Ollama: localhost:11434/v1 · LM Studio: localhost:1234/v1";
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                padding-left: 10px;
+                                                OutLink {
+                                                    text: root.key-link;
+                                                    clicked => { root.open-key-page(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    FormRow {
+                                        label: "Model";
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 6px;
+                                            Field {
+                                                text <=> root.model;
+                                                label: "Result model";
+                                                font-family: Type.mono;
+                                            }
+                                            // Asks the provider, then offers
+                                            // what it has in a dialogue.
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                CapsuleButton {
+                                                    text: root.fetching-models ? "Loading" : "Show models";
+                                                    enabled: !root.fetching-models;
+                                                    clicked => {
+                                                        root.awaiting-models = true;
+                                                        root.fetch-models();
+                                                    }
+                                                }
+                                            }
+                                            if root.model-error != "": HorizontalLayout {
+                                                padding-left: 14px;
+                                                Note {
+                                                    text: root.model-error;
+                                                    error: true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Speech: runs here; download, delete, find
+                                // on disk.
+                                VerticalLayout {
+                                    spacing: Space.gap;
+                                    VerticalLayout {
+                                        spacing: Space.row;
+                                        GroupHeader { text: "Speech"; }
+                                        Note {
+                                            text: "Turns your voice into the transcript, on this computer";
+                                        }
+                                    }
+                                    FormRow {
+                                        label: "Model";
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            padding-top: 8px;
+                                            Text {
+                                                text: root.speech-model-name;
+                                                color: Theme.text;
+                                                font-size: Type.body;
+                                                font-weight: 600;
+                                                wrap: word-wrap;
+                                            }
+                                            Note { text: "25 European languages, English and Spanish included"; }
+                                            Note { text: root.speech-model-status; }
+                                            if root.speech-model-error != "": Note {
+                                                text: root.speech-model-error;
+                                                error: true;
+                                            }
+                                        }
+                                    }
+                                    FormRow {
+                                        HorizontalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: Space.row;
+                                            // What is offered first, then the plain one.
+                                    if !root.speech-model-ready: CapsuleButton {
+                                        text: root.phase == Phase.preparing ? "Downloading" : "Download now";
+                                        enabled: root.phase == Phase.idle;
+                                        clicked => { root.download-models(); }
+                                    }
+                                    CapsuleButton {
+                                        text: "Open folder";
+                                        clicked => { root.open-models-folder(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                        }
+                                    }
+                                    // Every model on disk, the one not in use
+                                    // too: switching keeps both, and this is
+                                    // where either goes.
+                                    FormRow {
+                                        label: "Downloaded";
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: Space.tight;
+                                            if root.speech-models-on-disk.length == 0: Text {
+                                                height: Space.control;
+                                                text: "None yet";
+                                                color: Theme.text-quiet;
+                                                font-size: Type.body;
+                                                vertical-alignment: center;
+                                            }
+                                            for on-disk[row] in root.speech-models-on-disk: HorizontalLayout {
+                                                spacing: Space.gap;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    alignment: center;
+                                                    Text {
+                                                        text: on-disk.name;
+                                                        color: Theme.text;
+                                                        font-size: Type.body;
+                                                        overflow: elide;
+                                                    }
+                                                    Note { text: on-disk.size; }
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    IconButton {
+                                                        icon: IconSet.Trash2;
+                                                        icon-size: 18px;
+                                                        label: "Delete \{on-disk.name}";
+                                                        enabled: root.phase == Phase.idle;
+                                                        // Asks first: getting it back
+                                                        // is a large download.
+                                                        clicked => {
+                                                            root.speech-model-to-delete = row;
+                                                            root.query = 1;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // More below: the page's bottom edge fades.
+                    if settings-scroll.content-height + settings-scroll.content-y
+                        > settings-scroll.visible-height + 4px: Rectangle {
+                        y: parent.height - self.height;
+                        height: 28px;
+                        background: @linear-gradient(180deg,
+                            Theme.page.transparentize(1) 0%,
+                            Theme.page 100%);
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        // The sheet's buttons, in a strip that stays on screen at
+        // every height: the page scrolls above it. Close, or once
+        // something changed, Discard changes and Save.
+        Rectangle {
+            height: 48px;
+            background: Theme.bar;
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.rule;
+            }
+            HorizontalLayout {
+                padding-left: Space.page-x;
+                padding-right: Space.page-x;
+                spacing: Space.row;
+                alignment: end;
+                if root.settings-dirty: VerticalLayout {
+                    alignment: center;
+                    CapsuleButton {
+                        text: "Discard changes";
+                        clicked => {
+                            root.end-capture();
+                            root.revert-settings();
+                        }
+                    }
+                }
+                if !root.settings-dirty: VerticalLayout {
+                    alignment: center;
+                    CapsuleButton {
+                        text: "Close";
+                        clicked => { root.cancel-settings(); }
+                    }
+                }
+                if root.settings-dirty: VerticalLayout {
+                    alignment: center;
+                    CapsuleButton {
+                        text: "Save";
+                        kind: ButtonKind.primary;
+                        clicked => {
+                            root.end-capture();
+                            root.save-settings();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
